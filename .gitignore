@@ -1,0 +1,28 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+TestResults/
+coverage/
+
+# Local config & runtime data
+netwerk.json
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Node / Frontend
+node_modules/
+src/Netwerk.Dashboard/wwwroot/dist/
+src/Netwerk.Dashboard/playwright-report/
+src/Netwerk.Dashboard/test-results/
+npm-debug.log*
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Netwerk.Core\Netwerk.Core.csproj" />
+    <ProjectReference Include="..\..\src\Netwerk.Storage\Netwerk.Storage.csproj" />
+    <ProjectReference Include="..\..\src\Netwerk.Drivers\Netwerk.Drivers.csproj" />
+    <ProjectReference Include="..\..\src\Netwerk.Dashboard\Netwerk.Dashboard.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+  </ItemGroup>
+</Project>

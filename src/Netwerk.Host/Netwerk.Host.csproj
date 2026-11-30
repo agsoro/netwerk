@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Netwerk</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Netwerk.Core\Netwerk.Core.csproj" />
+    <ProjectReference Include="..\Netwerk.Storage\Netwerk.Storage.csproj" />
+    <ProjectReference Include="..\Netwerk.Drivers\Netwerk.Drivers.csproj" />
+    <ProjectReference Include="..\Netwerk.Dashboard\Netwerk.Dashboard.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,842 @@
+using System.Net;
+using Microsoft.AspNetCore.Http;
+using Netwerk.Core;
+using Netwerk.Dashboard;
+using Netwerk.Dashboard.Services;
+using Netwerk.Drivers;
+using Netwerk.Storage;
+using Xunit;
+
+namespace Netwerk.Dashboard.Tests;
+
+public sealed class DashboardTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public DashboardTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), "netwerk-dash-tests-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore temp cleanup
+        }
+    }
+
+    [Fact]
+    public void DashboardAuth_ValidatesTrustedProxyCidrAndRbac()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.Server.Auth.TrustedProxies = ["10.0.0.0/8", "172.16.0.1/32"];
+        cfg.Server.Rights.Enabled = true;
+
+        var auth = new DashboardAuth(cfg);
+
+        Assert.True(auth.IsTrustedProxy(IPAddress.Parse("10.1.2.3")));
+        Assert.True(auth.IsTrustedProxy(IPAddress.Parse("::ffff:10.1.2.3")));
+        Assert.True(auth.IsTrustedProxy(IPAddress.Parse("172.16.0.1")));
+        Assert.False(auth.IsTrustedProxy(IPAddress.Parse("192.168.1.5")));
+
+        var viewerCtx = new DefaultHttpContext();
+        viewerCtx.Request.Headers["Remote-User"] = "alice";
+        viewerCtx.Request.Headers["Remote-Groups"] = "users,viewers";
+        var viewer = auth.ResolveIdentity(viewerCtx);
+        Assert.True(viewer.Permissions["canView"]);
+        Assert.False(viewer.Permissions["canEditConfig"]);
+        Assert.False(viewer.Permissions["canManageInventory"]);
+
+        var adminCtx = new DefaultHttpContext();
+        adminCtx.Request.Headers["Remote-User"] = "bob";
+        adminCtx.Request.Headers["Remote-Groups"] = "admins,users";
+        var admin = auth.ResolveIdentity(adminCtx);
+        Assert.True(admin.Permissions["canEditConfig"]);
+        Assert.True(admin.Permissions["canManageInventory"]);
+        Assert.True(admin.Permissions["canRunTests"]);
+    }
+
+    [Fact]
+    public void DashboardDataService_AggregatesVlansAndTopology()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv.db"), new PassThroughSecretProtector());
+        var d1 = inv.UpsertDevice(new ManagedDevice { Id = "d1", Name = "CRS326", Host = "10.0.0.1" });
+        var d2 = inv.UpsertDevice(new ManagedDevice { Id = "d2", Name = "RB5009", Host = "10.0.0.2" });
+
+        inv.SaveDeviceSnapshot(
+            d1.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "sfp-sfpplus1", OperStatus = "up", AdminStatus = "up" }],
+            [new PortVlanMembership { DeviceId = d1.Id, DeviceName = d1.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" }],
+            [new NeighborLink { LocalDeviceId = d1.Id, LocalInterface = "sfp-sfpplus1", RemoteSystemName = "RB5009", RemoteInterface = "sfp-sfpplus1", Protocol = "lldp" }]);
+
+        inv.SaveDeviceSnapshot(
+            d2.Id,
+            [],
+            [new PortVlanMembership { DeviceId = d2.Id, DeviceName = d2.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "ether2", IsTagged = false, IsPvid = true, Mode = "access" }],
+            [new NeighborLink { LocalDeviceId = d2.Id, LocalInterface = "sfp-sfpplus1", RemoteSystemName = "CRS326", RemoteInterface = "sfp-sfpplus1", Protocol = "lldp" }]);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups.db")),
+            new TestStore(Path.Combine(_tempDir, "tests.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var matrix = svc.GetVlanMatrix();
+        var vlan10 = Assert.Single(matrix);
+        Assert.Equal(10, vlan10.VlanId);
+        Assert.Equal(2, vlan10.DeviceCount);
+        Assert.Equal(2, vlan10.PortCount);
+
+        var topo = svc.GetTopologyGraph();
+        Assert.Equal(2, topo.Nodes.Count);
+        var edge = Assert.Single(topo.Edges);
+        Assert.Equal("d1", edge.Source);
+        Assert.Equal("d2", edge.Target);
+        Assert.Contains(10, edge.Vlans);
+        Assert.Equal("trunk", edge.SourcePortMode);
+
+        var d1Node = topo.Nodes.Single(n => n.Id == "d1");
+        var sfpPort = d1Node.Ports.Single(p => p.Name == "sfp-sfpplus1");
+        Assert.Equal("RB5009", sfpPort.ConnectedToLabel);
+        Assert.Equal("sfp-sfpplus1", sfpPort.ConnectedToInterface);
+        Assert.Contains(10, sfpPort.TaggedVlans);
+        Assert.Contains(topo.AvailableVlans, v => v.VlanId == 10 && v.LinkCount == 1);
+    }
+
+    [Fact]
+    public void DashboardDataService_CorrelatesFdbHostsWithFleetArpAndSuppressesUplinks()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv2.db"), new PassThroughSecretProtector());
+        var router = inv.UpsertDevice(new ManagedDevice { Id = "r1", Name = "RB5009", Host = "10.0.0.1" });
+        var sw = inv.UpsertDevice(new ManagedDevice { Id = "s1", Name = "CRS326", Host = "10.0.0.2" });
+
+        inv.SaveDeviceSnapshot(
+            router.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "sfp1", OperStatus = "up", AdminStatus = "up" }],
+            [],
+            [new NeighborLink { LocalDeviceId = router.Id, LocalInterface = "sfp1", RemoteSystemName = "CRS326", RemoteInterface = "sfp1", Protocol = "lldp" }]);
+
+        inv.SaveDeviceSnapshot(
+            sw.Id,
+            [
+                new DeviceInterface { IfIndex = 1, Name = "sfp1", OperStatus = "up", AdminStatus = "up" },
+                new DeviceInterface { IfIndex = 4, Name = "ether4", OperStatus = "up", AdminStatus = "up", Pvid = 20, UntaggedVlans = [20] }
+            ],
+            [new PortVlanMembership { DeviceId = sw.Id, DeviceName = sw.Name, VlanId = 20, VlanName = "LAN", InterfaceName = "ether4", IsTagged = false, IsPvid = true, Mode = "access" }],
+            []);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms2.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups2.db")),
+            new TestStore(Path.Combine(_tempDir, "tests2.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit2.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards2.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        // Router has ARP entries for two MACs on the same device IP; switch sees both on ether4.
+        svc.GetDeviceState(router.Id)!.ArpTable =
+        [
+            new ArpEntry { IpAddress = "10.0.20.42", MacAddress = "DE:AD:BE:EF:00:42", InterfaceName = "vlan20" },
+            new ArpEntry { IpAddress = "10.0.20.42", MacAddress = "DE:AD:BE:EF:00:43", InterfaceName = "vlan20" }
+        ];
+        svc.GetDeviceState(router.Id)!.MacTable = [new MacTableEntry { MacAddress = "DE:AD:BE:EF:00:42", InterfaceName = "sfp1", VlanId = 20, IsLocal = false }];
+        svc.GetDeviceState(sw.Id)!.MacTable =
+        [
+            new MacTableEntry { MacAddress = "DE:AD:BE:EF:00:42", InterfaceName = "ether4", VlanId = 20, IsLocal = false },
+            new MacTableEntry { MacAddress = "DE:AD:BE:EF:00:43", InterfaceName = "ether4", VlanId = 20, IsLocal = false },
+            new MacTableEntry { MacAddress = "AA:BB:CC:DD:EE:02", InterfaceName = "ether4", VlanId = 20, IsLocal = false },
+            new MacTableEntry { MacAddress = "AA:BB:CC:DD:EE:01", InterfaceName = "ether4", VlanId = 20, IsLocal = false }
+        ];
+
+        var topo = svc.GetTopologyGraph();
+        var fdbEdge = Assert.Single(topo.Edges, e => e.Protocol == "fdb");
+        Assert.Equal("s1", fdbEdge.Source);
+        Assert.Equal("ether4", fdbEdge.SourceInterface);
+        Assert.Contains(20, fdbEdge.Vlans);
+
+        // Resolved IP host stays as its own box
+        var hostNode = topo.Nodes.Single(n => n.Id == fdbEdge.Target);
+        Assert.Equal("10.0.20.42", hostNode.Label);
+        Assert.Equal(2, hostNode.MacAddresses.Count);
+        Assert.Contains("DE:AD:BE:EF:00:42", hostNode.MacAddresses);
+        Assert.Contains("DE:AD:BE:EF:00:43", hostNode.MacAddresses);
+
+        // Unresolved L2-only MACs do NOT create a "Device on ..." box; they are recorded as LearnedMacs on the switch port
+        Assert.DoesNotContain(topo.Nodes, n => n.Id.StartsWith("host-port:", StringComparison.OrdinalIgnoreCase) || n.Label.StartsWith("Device on ", StringComparison.OrdinalIgnoreCase));
+        var swNode = topo.Nodes.Single(n => n.Id == sw.Id);
+        var ether4 = swNode.Ports.Single(p => p.Name == "ether4");
+        Assert.Equal(["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"], ether4.LearnedMacs);
+
+        // Networks overview should include router-configured subnet linked to VLAN 20 + active host count, plus inferred /24 for 10.0.0.x
+        svc.GetDeviceState(router.Id)!.IpAddresses =
+        [
+            new InterfaceIpAddress { IpAddress = "10.0.20.1", PrefixLength = 24, NetworkCidr = "10.0.20.0/24", InterfaceName = "vlan20", VlanId = 20, Comment = "LAN Subnet" }
+        ];
+        var overview = svc.GetNetworksOverview();
+        var vlan20Net = overview.Networks.Single(n => n.Cidr == "10.0.20.0/24");
+        Assert.Equal(20, vlan20Net.VlanId);
+        Assert.Equal("LAN Subnet", vlan20Net.Name);
+        Assert.Contains("10.0.20.42", vlan20Net.ActiveHosts);
+        Assert.NotEmpty(vlan20Net.VlanMemberships);
+        Assert.Contains(overview.Networks, n => n.Cidr == "10.0.0.0/24" && n.Source == "inferred");
+
+        // Verify OPNsense VLAN name takes priority over generic "VLAN 20" from a switch
+        var fw = inv.UpsertDevice(new ManagedDevice { Id = "fw1", Name = "OPNsense", Host = "10.0.0.254", DriverType = "opnsense-api", VendorProfile = "opnsense" });
+        svc.GetDeviceState(fw.Id)!.Vlans =
+        [
+            new PortVlanMembership { DeviceId = fw.Id, DeviceName = fw.Name, VlanId = 20, VlanName = "Corporate LAN", InterfaceName = "igb1", IsTagged = true }
+        ];
+        Assert.Equal("Corporate LAN", svc.GetVlanMatrix().Single(v => v.VlanId == 20).VlanName);
+        Assert.Equal("Corporate LAN", svc.GetTopologyGraph().AvailableVlans.Single(v => v.VlanId == 20).VlanName);
+
+        // Auto-crawl subnet selection must strictly allow RFC 1918 private networks and reject public CIDRs.
+        Assert.True(NetworkScanService.IsPrivateIpv4Cidr("192.168.88.0/24"));
+        Assert.True(NetworkScanService.IsPrivateIpv4Cidr("10.0.20.0/24"));
+        Assert.True(NetworkScanService.IsPrivateIpv4Cidr("172.16.5.0/24"));
+        Assert.False(NetworkScanService.IsPrivateIpv4Cidr("8.8.8.0/24"));
+        Assert.False(NetworkScanService.IsPrivateIpv4Cidr("172.32.0.0/24"));
+
+        var crawlSubnets = svc.CollectKnownPrivateSubnets(["10.0.20.0/24", "8.8.8.0/24", "192.168.88.0/16"]);
+        Assert.Contains("10.0.20.0/24", crawlSubnets);
+        Assert.Contains("192.168.88.0/24", crawlSubnets); // capped from /16 to /24
+        Assert.DoesNotContain("8.8.8.0/24", crawlSubnets);
+    }
+
+    [Fact]
+    public void DashboardDataService_AuthPermissionDenied_NoAlarmForRegularHostsAndWarningForInfra()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var alarms = new AlarmStore(Path.Combine(_tempDir, "alarms3.db"));
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv3.db"), new PassThroughSecretProtector());
+        var regularHost = inv.UpsertDevice(new ManagedDevice
+        {
+            Id = "h1",
+            Name = "host-192.168.1.50",
+            Host = "192.168.1.50",
+            DriverType = "ssh",
+            VendorProfile = "generic-posix",
+            Tags = ["auto-crawled"]
+        });
+        var managedSwitch = inv.UpsertDevice(new ManagedDevice
+        {
+            Id = "sw1",
+            Name = "CRS326",
+            Host = "192.168.1.2",
+            DriverType = "ssh",
+            VendorProfile = "mikrotik-routeros",
+            Tags = ["mikrotik", "switch"]
+        });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            alarms,
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups3.db")),
+            new TestStore(Path.Combine(_tempDir, "tests3.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit3.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards3.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        Assert.True(DashboardDataService.IsRegularHost(regularHost));
+        Assert.False(DashboardDataService.IsRegularHost(managedSwitch));
+        Assert.True(DashboardDataService.IsAuthFailure("SSH authentication failed: Permission denied (password)."));
+
+        // Pre-seed an old stale critical device_down alarm on the regular host to verify it auto-clears.
+        alarms.Raise($"{regularHost.Name} ({regularHost.Id})", "device_down", "critical", "old stale alarm");
+
+        // Regular host with Permission denied (password) -> NO alarm (not critical, not even warning)
+        svc.EvaluateAlarms(regularHost, new DeviceRuntimeState
+        {
+            Device = regularHost,
+            IsOnline = true,
+            LastError = "SSH authentication failed: Permission denied (password).",
+            ExtendedProperties = new Dictionary<string, string> { ["authStatus"] = "permission_denied" }
+        }, null);
+        Assert.Empty(alarms.GetAlarms(includeCleared: false));
+
+        // Managed switch with Permission denied (password) -> warning auth_failed (NOT critical device_down)
+        svc.EvaluateAlarms(managedSwitch, new DeviceRuntimeState
+        {
+            Device = managedSwitch,
+            IsOnline = true,
+            LastError = "SSH authentication failed: Permission denied (password).",
+            ExtendedProperties = new Dictionary<string, string> { ["authStatus"] = "permission_denied" }
+        }, null);
+        var active = Assert.Single(alarms.GetAlarms(includeCleared: false));
+        Assert.Equal("auth_failed", active.Type);
+        Assert.Equal("warning", active.Severity);
+    }
+
+    [Fact]
+    public void DashboardDataService_FirmwareOverview_AggregatesUpdatesAndDetectsFleetDrift()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv4.db"), new PassThroughSecretProtector());
+        var fw = inv.UpsertDevice(new ManagedDevice { Id = "fw1", Name = "OPNsense", Host = "10.0.0.1", DriverType = "opnsense-api", VendorProfile = "opnsense" });
+        var pve = inv.UpsertDevice(new ManagedDevice { Id = "pve1", Name = "pve-01", Host = "10.0.0.2", DriverType = "proxmox-api", VendorProfile = "proxmox" });
+        var apNew = inv.UpsertDevice(new ManagedDevice { Id = "ap1", Name = "AP-Office", Host = "10.0.0.10", DriverType = "snmp", VendorProfile = "zyxel-ap" });
+        var apOld = inv.UpsertDevice(new ManagedDevice { Id = "ap2", Name = "AP-Warehouse", Host = "10.0.0.11", DriverType = "snmp", VendorProfile = "zyxel-ap" });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms4.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups4.db")),
+            new TestStore(Path.Combine(_tempDir, "tests4.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit4.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards4.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var fwPoll = new DevicePollResult { DeviceId = fw.Id, IsOnline = true };
+        OpnsenseApiDriver.ParseFirmwareStatus("""
+        {
+          "product_version": "24.7.8",
+          "status": "update",
+          "needs_reboot": "0",
+          "upgrade_packages": [
+            { "name": "opnsense", "current_version": "24.7.8", "new_version": "24.7.10" },
+            { "name": "openssl", "current_version": "3.0.14", "new_version": "3.0.15" }
+          ]
+        }
+        """, fwPoll);
+        svc.GetDeviceState(fw.Id)!.IsOnline = true;
+        svc.GetDeviceState(fw.Id)!.Model = "OPNsense Firewall";
+        svc.GetDeviceState(fw.Id)!.FirmwareVersion = fwPoll.FirmwareVersion;
+        svc.GetDeviceState(fw.Id)!.ExtendedProperties = fwPoll.ExtendedProperties;
+
+        var pvePoll = new DevicePollResult { DeviceId = pve.Id, IsOnline = true };
+        ProxmoxApiDriver.ParseAptUpdates("""
+        {
+          "data": [
+            { "Package": "pve-manager", "OldVersion": "8.2.4", "Version": "8.2.7" }
+          ]
+        }
+        """, pvePoll);
+        svc.GetDeviceState(pve.Id)!.IsOnline = true;
+        svc.GetDeviceState(pve.Id)!.Model = "Proxmox VE";
+        svc.GetDeviceState(pve.Id)!.FirmwareVersion = "8.2.4";
+        svc.GetDeviceState(pve.Id)!.ExtendedProperties = pvePoll.ExtendedProperties;
+
+        // Two Zyxel NWA110AX APs on different firmware versions -> apOld should show fleet-drift
+        svc.GetDeviceState(apNew.Id)!.IsOnline = true;
+        svc.GetDeviceState(apNew.Id)!.Model = "NWA110AX";
+        svc.GetDeviceState(apNew.Id)!.FirmwareVersion = "6.60(ABTD.2)";
+
+        svc.GetDeviceState(apOld.Id)!.IsOnline = true;
+        svc.GetDeviceState(apOld.Id)!.Model = "NWA110AX";
+        svc.GetDeviceState(apOld.Id)!.FirmwareVersion = "6.50(ABTD.0)";
+
+        var overview = svc.GetFirmwareOverview();
+        Assert.Equal(4, overview.TotalDevices);
+        Assert.Equal(2, overview.UpdatesAvailableCount);
+        Assert.Equal(1, overview.FleetDriftCount);
+        Assert.Equal(4, overview.TotalPendingUpdates); // 2 OPNsense + 1 Proxmox + 1 fleet-drift AP
+
+        var fwRow = overview.Devices.Single(d => d.DeviceId == fw.Id);
+        Assert.Equal("update-available", fwRow.UpdateStatus);
+        Assert.Equal("24.7.10", fwRow.LatestVersion);
+        Assert.Equal(2, fwRow.PendingItems.Count);
+
+        var apOldRow = overview.Devices.Single(d => d.DeviceId == apOld.Id);
+        Assert.True(apOldRow.HasFleetDrift);
+        Assert.Equal("fleet-drift", apOldRow.UpdateStatus);
+        Assert.Equal("6.60(ABTD.2)", apOldRow.FleetNewestVersion);
+    }
+
+    [Fact]
+    public void DashboardDataService_HierarchyOverview_BuildsLocationDeviceBridgeInterfaceVlanIpTree()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv5.db"), new PassThroughSecretProtector());
+        var sw = inv.UpsertDevice(new ManagedDevice
+        {
+            Id = "sw-hq",
+            Name = "CRS326-HQ",
+            Host = "10.10.0.2",
+            Site = "HQ-Rack1",
+            DriverType = "snmp+ssh",
+            VendorProfile = "mikrotik-routeros"
+        });
+
+        inv.SaveDeviceSnapshot(
+            sw.Id,
+            [
+                new DeviceInterface { IfIndex = 1, Name = "bridge1", OperStatus = "up", AdminStatus = "up", MacAddress = "AA:BB:CC:DD:EE:01" },
+                new DeviceInterface { IfIndex = 2, Name = "ether2", OperStatus = "up", AdminStatus = "up", MacAddress = "AA:BB:CC:DD:EE:02", Pvid = 20, UntaggedVlans = [20] }
+            ],
+            [
+                new PortVlanMembership { DeviceId = sw.Id, DeviceName = sw.Name, VlanId = 20, VlanName = "Office", InterfaceName = "ether2", IsTagged = false, IsPvid = true, Mode = "access" }
+            ],
+            []);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms5.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups5.db")),
+            new TestStore(Path.Combine(_tempDir, "tests5.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit5.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards5.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        svc.GetDeviceState(sw.Id)!.IsOnline = true;
+        svc.GetDeviceState(sw.Id)!.IpAddresses =
+        [
+            new InterfaceIpAddress { IpAddress = "10.10.20.1", PrefixLength = 24, NetworkCidr = "10.10.20.0/24", InterfaceName = "bridge1", VlanId = 20 }
+        ];
+
+        inv.UpsertLocation(new NetworkLocation
+        {
+            Name = "PVE-Prod",
+            LocationType = "proxmox-cluster",
+            ParentLocation = "HQ-Rack1",
+            Description = "3-node Proxmox HA cluster"
+        });
+
+        var hier = svc.GetHierarchyOverview();
+        Assert.Equal(2, hier.Locations.Count);
+        var loc = hier.Locations.Single(l => l.Name == "HQ-Rack1");
+        Assert.Equal("rack", loc.LocationType);
+        Assert.Equal(1, loc.DeviceCount);
+        Assert.Equal(1, loc.BridgeCount);
+        Assert.Equal(2, loc.InterfaceCount);
+        Assert.Contains(20, loc.VlanIds);
+
+        var pveCluster = hier.Locations.Single(l => l.Name == "PVE-Prod");
+        Assert.Equal("proxmox-cluster", pveCluster.LocationType);
+        Assert.Equal("HQ-Rack1", pveCluster.ParentLocation);
+
+        var eth2 = hier.Interfaces.Single(i => i.Name == "ether2");
+        Assert.Equal("bridge1", eth2.BridgeName);
+        Assert.Equal("AA:BB:CC:DD:EE:02", eth2.MacAddress);
+        Assert.Equal(20, eth2.Pvid);
+
+        var ip = hier.Ips.Single(i => i.IpAddress == "10.10.20.1");
+        Assert.Equal("HQ-Rack1", ip.Site);
+        Assert.Equal("bridge1", ip.InterfaceName);
+        Assert.Equal(20, ip.VlanId);
+        Assert.Equal("Office", ip.VlanName);
+    }
+
+    [Fact]
+    public void DashboardDataService_ProxmoxVmDetection_MatchesByMacAndParsesConfig()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv6.db"), new PassThroughSecretProtector());
+        var pve = inv.UpsertDevice(new ManagedDevice { Id = "pve-1", Name = "pve-node1", Host = "10.0.0.10", Site = "PVE-Cluster", DriverType = "proxmox-api", VendorProfile = "proxmox" });
+        var vmDev = inv.UpsertDevice(new ManagedDevice { Id = "vm-app", Name = "app-srv01", Host = "10.0.20.55", Site = "auto-discovered", DriverType = "ping", VendorProfile = "generic-posix" });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms6.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups6.db")),
+            new TestStore(Path.Combine(_tempDir, "tests6.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit6.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards6.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var guest = new ProxmoxGuestInfo { Vmid = 101, Name = "app-srv01", Type = "qemu", Node = "pve1", Status = "running" };
+        ProxmoxApiDriver.ParseGuestConfig("""
+        {
+          "data": {
+            "cores": 4,
+            "memory": 8192,
+            "digest": "volatile-should-be-skipped",
+            "net0": "virtio=BC:24:11:AA:BB:CC,bridge=vmbr0,tag=20"
+          }
+        }
+        """, guest);
+
+        Assert.Contains("BC:24:11:AA:BB:CC", guest.MacAddresses);
+        Assert.Contains("vmbr0", guest.Bridges);
+        Assert.Contains(20, guest.VlanIds);
+        Assert.DoesNotContain("digest", guest.ConfigText!);
+        Assert.Contains("cores: 4", guest.ConfigText!);
+
+        svc.GetDeviceState(pve.Id)!.ProxmoxGuests = [guest];
+        svc.GetDeviceState(pve.Id)!.ArpTable = [new ArpEntry { IpAddress = "10.0.20.55", MacAddress = "BC:24:11:AA:BB:CC", InterfaceName = "vmbr0" }];
+
+        svc.CorrelateProxmoxVms();
+
+        var vmState = svc.GetDeviceState(vmDev.Id)!;
+        Assert.Equal("true", vmState.ExtendedProperties["isVirtualMachine"]);
+        Assert.Equal("qemu", vmState.ExtendedProperties["vmType"]);
+        Assert.Equal("101", vmState.ExtendedProperties["proxmoxVmid"]);
+        Assert.Equal(pve.Id, vmState.ExtendedProperties["proxmoxHostId"]);
+        Assert.Equal("PVE-Cluster", vmState.ExtendedProperties["proxmoxCluster"]);
+        Assert.Equal("vmbr0", vmState.ExtendedProperties["proxmoxBridge"]);
+        Assert.Equal("20", vmState.ExtendedProperties["proxmoxVlan"]);
+        // VM's location must be automatically updated from "auto-discovered" to the Proxmox cluster and persisted with type "proxmox-cluster"
+        Assert.Equal("PVE-Cluster", inv.GetDevice(vmDev.Id)!.Site);
+        Assert.Contains(inv.GetLocations(), l => l.Name == "PVE-Cluster" && l.LocationType == "proxmox-cluster");
+        // VM's virtual NIC (bridge, MAC) and VLAN must be synthesized from Proxmox VM config
+        var vmNic = Assert.Single(vmState.Interfaces);
+        Assert.Equal("net0", vmNic.Name);
+        Assert.Equal("vmbr0", vmNic.BridgeName);
+        Assert.Equal("BC:24:11:AA:BB:CC", vmNic.MacAddress);
+        Assert.Equal(20, vmNic.Pvid);
+        var vmVlan = Assert.Single(vmState.Vlans);
+        Assert.Equal(20, vmVlan.VlanId);
+        Assert.Equal("net0", vmVlan.InterfaceName);
+
+        // Proxmox VM interfaces must also appear integrated under the Proxmox host's bridge in HierarchyOverview
+        var hier = svc.GetHierarchyOverview();
+        var pveVmPort = hier.Interfaces.Single(i => i.DeviceId == pve.Id && i.Name == "app-srv01/net0");
+        Assert.Equal("vmbr0", pveVmPort.BridgeName);
+        Assert.Equal("BC:24:11:AA:BB:CC", pveVmPort.MacAddress);
+        Assert.Equal(20, pveVmPort.Pvid);
+        Assert.Equal(vmDev.Id, pveVmPort.ConnectedToDeviceId);
+
+        // Unmatched Proxmox VM (e.g. "agsoro" not yet in inventory) must be auto-created as a ManagedDevice in the Proxmox cluster
+        var unmatchedGuest = new ProxmoxGuestInfo
+        {
+            Vmid = 105,
+            Name = "agsoro",
+            Type = "qemu",
+            Node = "pve1",
+            Status = "running",
+            MacAddresses = ["BC:24:11:99:88:77"],
+            Bridges = ["vmbr0"],
+            VlanIds = [30],
+            Nics = [new ProxmoxGuestNic { Name = "net0", MacAddress = "BC:24:11:99:88:77", Bridge = "vmbr0", VlanId = 30 }]
+        };
+        svc.GetDeviceState(pve.Id)!.ProxmoxGuests.Add(unmatchedGuest);
+        svc.CorrelateProxmoxVms();
+
+        var agsoro = inv.GetDevices().Single(d => d.Name == "agsoro");
+        Assert.Equal("PVE-Cluster", agsoro.Site);
+        Assert.Contains("proxmox-vm", agsoro.Tags);
+        var agsoroState = svc.GetDeviceState(agsoro.Id)!;
+        Assert.Equal("true", agsoroState.ExtendedProperties["isVirtualMachine"]);
+        Assert.Equal("105", agsoroState.ExtendedProperties["proxmoxVmid"]);
+        Assert.Single(agsoroState.Vlans, v => v.VlanId == 30);
+
+        // Deleting net0 from agsoro in Proxmox must prune the NIC, its VLAN, and its proxmox-bridge link
+        unmatchedGuest.Nics.Clear();
+        unmatchedGuest.MacAddresses.Clear();
+        unmatchedGuest.VlanIds.Clear();
+        svc.CorrelateProxmoxVms();
+        Assert.Empty(agsoroState.Interfaces);
+        Assert.Empty(agsoroState.Vlans);
+        Assert.DoesNotContain(svc.GetDeviceState(pve.Id)!.Neighbors, n => n.RemoteDeviceId == agsoro.Id);
+    }
+
+    [Fact]
+    public void DashboardDataService_OpnsenseDhcpEnrichment_UpgradesGenericNamesAndEnrichesHierarchy()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv7.db"), new PassThroughSecretProtector());
+        var fw = inv.UpsertDevice(new ManagedDevice { Id = "fw-opn", Name = "OPNsense-GW", Host = "10.0.20.1", Site = "HQ", DriverType = "opnsense-api", VendorProfile = "opnsense" });
+        var genericHost = inv.UpsertDevice(new ManagedDevice { Id = "h-nas", Name = "host-10.0.20.77", Host = "10.0.20.77", Site = "HQ", DriverType = "ping", VendorProfile = "generic-posix", Notes = "Auto-crawled from 10.0.20.0/24" });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms7.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups7.db")),
+            new TestStore(Path.Combine(_tempDir, "tests7.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit7.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards7.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var kea = OpnsenseApiDriver.ParseDhcpRows("""
+        {
+          "rows": [
+            { "ip_address": "10.0.20.77", "hw_address": "00:11:32:AA:BB:CC", "hostname": "synology-nas", "description": "Primary NAS" },
+            { "ip_address": "10.0.20.88", "hw_address": "00:11:32:DD:EE:FF", "hostname": "office-printer", "description": "HP LaserJet" }
+          ]
+        }
+        """, "kea-reservation", isStaticDefault: true);
+
+        svc.GetDeviceState(fw.Id)!.DhcpHosts = kea;
+        svc.EnrichInventoryFromDhcpHosts();
+
+        // Generic auto-crawled device name & notes must be upgraded in SQLite inventory
+        var updated = inv.GetDevice(genericHost.Id)!;
+        Assert.Equal("synology-nas", updated.Name);
+        Assert.Equal("Primary NAS", updated.Notes);
+
+        var st = svc.GetDeviceState(genericHost.Id)!;
+        Assert.Equal("Static Reservation", st.ExtendedProperties["dhcpType"]);
+        Assert.Equal("OPNsense-GW", st.ExtendedProperties["dhcpServer"]);
+
+        // Unmanaged static reservation should also appear with its real hostname in Hierarchy IPs
+        var hier = svc.GetHierarchyOverview();
+        var printerIp = hier.Ips.Single(i => i.IpAddress == "10.0.20.88");
+        Assert.Equal("office-printer", printerIp.DeviceName);
+        Assert.Equal("kea-reservation", printerIp.Source);
+
+        // Secondary IP of the firewall (e.g. host-10.10.10.1) must be automatically merged/removed as a duplicate host
+        var dupHost = inv.UpsertDevice(new ManagedDevice { Id = "dup-fw-vlan10", Name = "host-10.10.10.1", Host = "10.10.10.1", Site = "auto-discovered", DriverType = "ping", VendorProfile = "generic-posix", Tags = ["auto-crawled"] });
+        svc.GetDeviceState(fw.Id)!.IpAddresses =
+        [
+            new InterfaceIpAddress { IpAddress = "10.0.20.1", PrefixLength = 24, NetworkCidr = "10.0.20.0/24", InterfaceName = "vtnet0" },
+            new InterfaceIpAddress { IpAddress = "10.10.10.1", PrefixLength = 24, NetworkCidr = "10.10.10.0/24", InterfaceName = "vlan10", VlanId = 10 }
+        ];
+        var mergedCount = svc.DeduplicateSecondaryIpDevices();
+        Assert.Equal(1, mergedCount);
+        Assert.Null(inv.GetDevice(dupHost.Id));
+    }
+
+    [Fact]
+    public void ConfigBackupStore_TracksOsAndHwConfigsIndependentlyPerDevice()
+    {
+        var store = new ConfigBackupStore(Path.Combine(_tempDir, "backups-hw-os.db"));
+
+        var (os1, os1Changed) = store.SaveBackupIfChanged("fw-vm", "OPNsense-VM", "<opnsense><version>24.7</version></opnsense>", "scheduler", configType: "os");
+        var (hw1, hw1Changed) = store.SaveBackupIfChanged("fw-vm", "OPNsense-VM", "cores: 4\nmemory: 4096\nnet0: virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0,tag=10", "proxmox:pve1", configType: "hw");
+
+        Assert.True(os1Changed);
+        Assert.True(hw1Changed);
+        Assert.Equal("os", os1.ConfigType);
+        Assert.Equal("hw", hw1.ConfigType);
+
+        // Re-saving unchanged OS or HW config must deduplicate independently without colliding
+        var (_, osDupChanged) = store.SaveBackupIfChanged("fw-vm", "OPNsense-VM", "<opnsense><version>24.7</version></opnsense>", "scheduler", configType: "os");
+        var (_, hwDupChanged) = store.SaveBackupIfChanged("fw-vm", "OPNsense-VM", "cores: 4\nmemory: 4096\nnet0: virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0,tag=10", "proxmox:pve1", configType: "hw");
+        Assert.False(osDupChanged);
+        Assert.False(hwDupChanged);
+
+        Assert.Equal(2, store.GetBackups("fw-vm").Count);
+        Assert.Single(store.GetBackups("fw-vm", configType: "os"));
+        Assert.Single(store.GetBackups("fw-vm", configType: "hw"));
+    }
+
+    [Fact]
+    public void DashboardDataService_ConnectsWirelessHostsToAccessPoints()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-ap.db"), new PassThroughSecretProtector());
+        var router = inv.UpsertDevice(new ManagedDevice { Id = "r1", Name = "OPNsense", Host = "10.0.0.1", VendorProfile = "opnsense" });
+        var sw = inv.UpsertDevice(new ManagedDevice { Id = "s1", Name = "CRS326", Host = "10.0.0.2", VendorProfile = "mikrotik" });
+        var leafAp = inv.UpsertDevice(new ManagedDevice { Id = "ap1", Name = "NWA50AX", Host = "10.0.0.10", VendorProfile = "zyxel-ap", Tags = ["ap"] });
+        var capAp = inv.UpsertDevice(new ManagedDevice { Id = "ap2", Name = "cAP-ax", Host = "10.0.0.11", VendorProfile = "mikrotik", Tags = ["ap"] });
+        var managedWirelessHost = inv.UpsertDevice(new ManagedDevice { Id = "h1", Name = "WorkLaptop", Host = "10.0.20.100", DriverType = "ping", VendorProfile = "generic-posix" });
+        var capManagedHost = inv.UpsertDevice(new ManagedDevice { Id = "h2", Name = "Tablet", Host = "10.0.20.200", DriverType = "ping", VendorProfile = "generic-posix" });
+
+        inv.SaveDeviceSnapshot(
+            sw.Id,
+            [
+                new DeviceInterface { IfIndex = 5, Name = "ether5", OperStatus = "up", AdminStatus = "up", TaggedVlans = [1, 2, 10, 20] },
+                new DeviceInterface { IfIndex = 6, Name = "ether6", OperStatus = "up", AdminStatus = "up" }
+            ],
+            [],
+            [
+                new NeighborLink { LocalDeviceId = sw.Id, LocalInterface = "ether6", RemoteSystemName = capAp.Name, RemoteInterface = "ether1", Protocol = "lldp" }
+            ]);
+
+        inv.SaveDeviceSnapshot(
+            capAp.Id,
+            [
+                new DeviceInterface { IfIndex = 1, Name = "ether1", OperStatus = "up", AdminStatus = "up" },
+                new DeviceInterface { IfIndex = 2, Name = "wifi1", OperStatus = "up", AdminStatus = "up" }
+            ],
+            [],
+            []);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-ap.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-ap.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-ap.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-ap.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-ap.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        // Scenario 1: Leaf Zyxel AP has no MacTable of its own; switch sees AP mgmt MAC (VLAN 1) + wireless clients on ether5 (trunk with VLANs 1,2,10,20).
+        var routerArp = new List<ArpEntry>
+        {
+            new() { IpAddress = "10.0.0.10", MacAddress = "00:11:22:33:44:10", InterfaceName = "vlan1" },
+            new() { IpAddress = "10.0.20.99", MacAddress = "11:22:33:44:55:99", InterfaceName = "vlan20" },
+            new() { IpAddress = "10.0.20.100", MacAddress = "11:22:33:44:55:AA", InterfaceName = "vlan20" },
+            new() { IpAddress = "10.0.20.200", MacAddress = "22:33:44:55:66:00", InterfaceName = "vlan20" }
+        };
+        var swMacs = new List<MacTableEntry>
+        {
+            new() { MacAddress = "00:11:22:33:44:10", InterfaceName = "ether5", VlanId = 1, IsLocal = false },
+            new() { MacAddress = "11:22:33:44:55:99", InterfaceName = "ether5", VlanId = 20, IsLocal = false },
+            new() { MacAddress = "11:22:33:44:55:AA", InterfaceName = "ether5", VlanId = 20, IsLocal = false }
+        };
+
+        // Scenario 2: cAP-ax has 15 clients on wifi1 (> 12 switch cutoff), including 1 managed host + 14 unmanaged hosts.
+        var capMacs = new List<MacTableEntry>
+        {
+            new() { MacAddress = "22:33:44:55:66:00", InterfaceName = "wifi1", VlanId = 20, IsLocal = false }
+        };
+        for (var i = 1; i <= 14; i++)
+        {
+            var mac = $"22:33:44:55:66:{i:X2}";
+            routerArp.Add(new ArpEntry { IpAddress = $"10.0.20.{200 + i}", MacAddress = mac, InterfaceName = "vlan20" });
+            capMacs.Add(new MacTableEntry { MacAddress = mac, InterfaceName = "wifi1", VlanId = 20, IsLocal = false });
+            swMacs.Add(new MacTableEntry { MacAddress = mac, InterfaceName = "ether6", VlanId = 20, IsLocal = false });
+        }
+
+        svc.GetDeviceState(router.Id)!.ArpTable = routerArp;
+        svc.GetDeviceState(sw.Id)!.MacTable = swMacs;
+        svc.GetDeviceState(capAp.Id)!.MacTable = capMacs;
+
+        var topo = svc.GetTopologyGraph();
+
+        // Switch->AP FDB trunk link must preserve all configured trunk VLANs [1,2,10,20], not collapse to [1].
+        var swToApEdge = topo.Edges.Single(e => e.Source == sw.Id && e.SourceInterface == "ether5" && e.Target == leafAp.Id);
+        Assert.Equal([1, 2, 10, 20], swToApEdge.Vlans);
+
+        // Both the unmanaged and managed hosts behind leafAp must connect to ap1 (not dropped by ether5 uplink).
+        Assert.Contains(topo.Edges, e => e.Source == leafAp.Id && e.Target == "host-ip:10.0.20.99");
+        Assert.Contains(topo.Edges, e => e.Source == leafAp.Id && e.Target == managedWirelessHost.Id);
+
+        // All 15 clients on capAp:wifi1 (1 managed + 14 unmanaged) must connect to ap2:wifi1.
+        Assert.Contains(topo.Edges, e => e.Source == capAp.Id && e.SourceInterface == "wifi1" && e.Target == capManagedHost.Id);
+        var capUnmanagedEdges = topo.Edges.Where(e => e.Source == capAp.Id && e.SourceInterface == "wifi1" && e.Target.StartsWith("host-ip:10.0.20.2", StringComparison.Ordinal)).ToList();
+        Assert.Equal(14, capUnmanagedEdges.Count);
+    }
+
+    [Fact]
+    public void DashboardDataService_ClearAllDevices_RemovesDevicesSnapshotsAndLinksButKeepsCredentials()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-clear.db"), new PassThroughSecretProtector());
+        var cred = inv.UpsertCredentialProfile(new CredentialProfile { Name = "lab-creds", Protocol = "snmp+ssh", SnmpCommunity = "public" });
+        var d1 = inv.UpsertDevice(new ManagedDevice { Id = "d1", Name = "SW1", Host = "10.0.0.1", CredentialProfileId = cred.Id });
+        var d2 = inv.UpsertDevice(new ManagedDevice { Id = "d2", Name = "SW2", Host = "10.0.0.2", CredentialProfileId = cred.Id });
+        inv.SaveDeviceSnapshot(d1.Id, [new DeviceInterface { IfIndex = 1, Name = "ether1", OperStatus = "up", AdminStatus = "up" }], [], []);
+        inv.AddManualTopologyLink(new ManualTopologyLink { SourceDeviceId = d1.Id, SourceInterface = "ether1", TargetDeviceId = d2.Id, TargetInterface = "ether1" });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-clear.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-clear.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-clear.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-clear.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-clear.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        Assert.Equal(2, svc.GetDeviceStates().Count);
+        Assert.Single(inv.GetManualTopologyLinks());
+
+        var (devicesRemoved, linksRemoved) = svc.ClearAllDevices();
+        Assert.Equal(2, devicesRemoved);
+        Assert.Equal(1, linksRemoved);
+        Assert.Empty(inv.GetDevices());
+        Assert.Empty(inv.GetManualTopologyLinks());
+        Assert.Empty(svc.GetDeviceStates());
+        Assert.Empty(svc.GetTopologyGraph().Nodes);
+        Assert.Empty(svc.GetTopologyGraph().Edges);
+        Assert.Single(inv.GetCredentialProfiles());
+    }
+
+    [Fact]
+    public void DashboardDataService_IcmpDevicesPollOnStartupThenEvery30Minutes()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+        Assert.Equal(30, cfg.Polling.IcmpPollIntervalMinutes);
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-icmp.db"), new PassThroughSecretProtector());
+        var pingHost = inv.UpsertDevice(new ManagedDevice { Id = "p1", Name = "Printer", Host = "10.0.0.50", DriverType = "ping" });
+        var snmpSwitch = inv.UpsertDevice(new ManagedDevice { Id = "s1", Name = "Switch", Host = "10.0.0.2", DriverType = "snmp" });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-icmp.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-icmp.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-icmp.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-icmp.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-icmp.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var t0 = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
+
+        // Initial startup: both ping and snmp devices should be polled immediately.
+        Assert.True(svc.ShouldPollDevice(pingHost, t0));
+        Assert.True(svc.ShouldPollDevice(snmpSwitch, t0));
+
+        // After initial poll: pingHost is skipped until 30 minutes elapse; snmpSwitch polls on normal tick.
+        svc.GetDeviceState(pingHost.Id)!.LastPolledAt = t0;
+        svc.GetDeviceState(snmpSwitch.Id)!.LastPolledAt = t0;
+
+        Assert.False(svc.ShouldPollDevice(pingHost, t0.AddMinutes(1)));
+        Assert.False(svc.ShouldPollDevice(pingHost, t0.AddMinutes(29)));
+        Assert.True(svc.ShouldPollDevice(pingHost, t0.AddMinutes(30)));
+        Assert.True(svc.ShouldPollDevice(snmpSwitch, t0.AddSeconds(30)));
+    }
+}

@@ -1,0 +1,10 @@
+<Project>
+  <Target Name="IncrementVersionBuild"
+          AfterTargets="Build"
+          Condition="'$(MSBuildProjectName)' == 'Netwerk.Host' AND '$(DOTNET_RUNNING_IN_CONTAINER)' != 'true' AND '$(SkipVersionIncrement)' != 'true'">
+    <PropertyGroup>
+      <_NextBuild>$([MSBuild]::Add($(VersionBuild), 1))</_NextBuild>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(VersionFile)" Lines="$(_NextBuild)" Overwrite="true" />
+  </Target>
+</Project>

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <AddRazorSupportForMvc>true</AddRazorSupportForMvc>
+    <StaticWebAssetBasePath>ntwk</StaticWebAssetBasePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Netwerk.Core\Netwerk.Core.csproj" />
+    <ProjectReference Include="..\Netwerk.Storage\Netwerk.Storage.csproj" />
+    <ProjectReference Include="..\Netwerk.Drivers\Netwerk.Drivers.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Remove="node_modules\**" />
+    <Content Remove="playwright-report\**" />
+    <Content Remove="test-results\**" />
+    <Content Remove="src\frontend\**" />
+    <Content Remove="tests\**" />
+  </ItemGroup>
+</Project>

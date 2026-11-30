@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Netwerk core domain models, configuration, logging, and driver abstractions.</Description>
+  </PropertyGroup>
+</Project>

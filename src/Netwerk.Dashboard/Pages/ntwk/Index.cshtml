@@ -1,0 +1,21 @@
+@page "/ntwk/{*url}"
+@{
+    Layout = null;
+}
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Netwerk — Network Operations</title>
+  <link rel="stylesheet" href="/ntwk/dist/css/app.css" />
+  <link rel="stylesheet" href="/ntwk/lib/gridstack.min.css" />
+</head>
+<body class="bg-slate-950 text-slate-100 antialiased selection:bg-sky-500/30">
+  @Html.AntiForgeryToken()
+  <div id="app"></div>
+  <script src="/ntwk/lib/apexcharts.js" defer></script>
+  <script src="/ntwk/lib/gridstack-all.js" defer></script>
+  <script type="module" src="/ntwk/dist/js/app.bundle.js"></script>
+</body>
+</html>

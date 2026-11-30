@@ -1,0 +1,55 @@
+{
+  "server": {
+    "port": 5000,
+    "basePath": "/ntwk",
+    "dataDirectory": "data",
+    "auth": {
+      "trustedProxies": [
+        "127.0.0.1/32",
+        "::1/128",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "10.0.0.0/8"
+      ]
+    },
+    "rights": {
+      "enabled": false,
+      "adminGroups": ["admins"],
+      "operatorGroups": ["operators", "admins"],
+      "viewerGroups": ["viewers", "users", "operators", "admins"]
+    }
+  },
+  "modules": {
+    "dashboards": true,
+    "devices": true,
+    "vlans": true,
+    "tests": true,
+    "topology": true,
+    "backups": true,
+    "alarms": true,
+    "logs": true,
+    "heartbeat": true,
+    "discovery": true,
+    "terminal": false
+  },
+  "polling": {
+    "defaultPollIntervalSeconds": 30,
+    "icmpPollIntervalMinutes": 30,
+    "backupIntervalMinutes": 1440,
+    "testSchedulerTickSeconds": 10,
+    "highCpuThresholdPercent": 85,
+    "highTempThresholdCelsius": 70
+  },
+  "influxDb": {
+    "enabled": true,
+    "url": "http://localhost:8086",
+    "org": "netwerk",
+    "bucket": "netwerk_metrics",
+    "token": "change-me-in-netwerk-json",
+    "batchSize": 50,
+    "flushIntervalSeconds": 5
+  },
+  "testingSeed": {
+    "enabled": false
+  }
+}
