@@ -1157,4 +1157,79 @@ public sealed class DashboardTests : IDisposable
         Assert.Contains("r20:sfp-sfpplus1", endpoints);
         Assert.Contains("sw25:ether24", endpoints);
     }
+
+    [Fact]
+    public void DashboardDataService_DoesNotLeakSwitchTrunkVlansOrDuplicateFdbLinksToProxmoxVms()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-pve-fdb.db"), new PassThroughSecretProtector());
+        var sw = inv.UpsertDevice(new ManagedDevice { Id = "sw15", Name = "Floor-P1-15", Host = "10.192.10.15", DriverType = "snmp+ssh", VendorProfile = "mikrotik-routeros" });
+        var pve = inv.UpsertDevice(new ManagedDevice { Id = "pve10", Name = "pve-10", Host = "10.192.10.10", DriverType = "proxmox-api", VendorProfile = "proxmox" });
+        var vm = inv.UpsertDevice(new ManagedDevice { Id = "vm-nvr", Name = "nvr.lalatec", Host = "10.192.30.60", DriverType = "ping", VendorProfile = "generic-posix" });
+        var standaloneHost = inv.UpsertDevice(new ManagedDevice { Id = "host-tool", Name = "standalone-host", Host = "10.192.30.70", DriverType = "ping", VendorProfile = "generic-posix" });
+
+        // Switch trunk port carries VLAN 2 (WAN) + VLAN 10 + VLAN 30, and sees both MACs in FDB on VLAN 30
+        inv.SaveDeviceSnapshot(
+            sw.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "sfp-sfpplus1", OperStatus = "up", AdminStatus = "up", TaggedVlans = [2, 10, 30] }],
+            [
+                new PortVlanMembership { DeviceId = sw.Id, DeviceName = sw.Name, VlanId = 2, VlanName = "WAN", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = sw.Id, DeviceName = sw.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = sw.Id, DeviceName = sw.Name, VlanId = 30, VlanName = "SERVERS", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" }
+            ],
+            [],
+            macTable:
+            [
+                new MacTableEntry { MacAddress = "AA:BB:CC:00:00:60", InterfaceName = "sfp-sfpplus1", VlanId = 30, IsLocal = false },
+                new MacTableEntry { MacAddress = "AA:BB:CC:00:00:70", InterfaceName = "sfp-sfpplus1", VlanId = 30, IsLocal = false }
+            ],
+            arpTable:
+            [
+                new ArpEntry { IpAddress = "10.192.30.60", MacAddress = "AA:BB:CC:00:00:60", InterfaceName = "vlan30" },
+                new ArpEntry { IpAddress = "10.192.30.70", MacAddress = "AA:BB:CC:00:00:70", InterfaceName = "vlan30" }
+            ]);
+
+        // Proxmox host wires vm-nvr via proxmox-bridge on VLAN 30 (NOT VLAN 2)
+        inv.SaveDeviceSnapshot(
+            pve.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "vmbr0", OperStatus = "up", AdminStatus = "up" }],
+            [],
+            [
+                new NeighborLink { LocalDeviceId = pve.Id, LocalInterface = "vmbr0", RemoteDeviceId = vm.Id, RemoteSystemName = vm.Name, RemoteInterface = "net0", RemoteMac = "AA:BB:CC:00:00:60", Protocol = "proxmox-bridge", VlanId = 30 }
+            ]);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-pve-fdb.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-pve-fdb.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-pve-fdb.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-pve-fdb.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-pve-fdb.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var vmState = svc.GetDeviceState(vm.Id)!;
+        vmState.ExtendedProperties["isVirtualMachine"] = "true";
+        vmState.ExtendedProperties["proxmoxHostId"] = pve.Id;
+
+        var topo = svc.GetTopologyGraph();
+
+        // 1. Proxmox VM must ONLY be linked to its Proxmox host (VLAN 30), never directly to Floor-P1-15 via FDB
+        var vmEdges = topo.Edges.Where(e => e.Source == vm.Id || e.Target == vm.Id).ToList();
+        var vmEdge = Assert.Single(vmEdges);
+        Assert.Equal(pve.Id, vmEdge.Source);
+        Assert.Equal([30], vmEdge.Vlans);
+        Assert.DoesNotContain(2, vmEdge.Vlans);
+
+        // 2. Standalone host learned on switch trunk port via FDB must ONLY get its FDB VLAN (30), never WAN VLAN 2
+        var hostEdge = Assert.Single(topo.Edges, e => e.Source == standaloneHost.Id || e.Target == standaloneHost.Id);
+        Assert.Equal([30], hostEdge.Vlans);
+        Assert.DoesNotContain(2, hostEdge.Vlans);
+    }
 }

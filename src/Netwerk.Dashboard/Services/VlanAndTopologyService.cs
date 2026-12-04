@@ -843,6 +843,18 @@ public sealed partial class DashboardDataService
             }
 
             var targetIsInfra = stateById.TryGetValue(existingNodeId, out var targetState) && IsInfraDevice(targetState);
+
+            // Proxmox VMs/LXCs already wired to their parent hypervisor via proxmox-bridge should not
+            // receive duplicate upstream switch FDB links (which bypass the hypervisor and inherit switch trunk VLANs).
+            if (targetState is not null &&
+                string.Equals(targetState.ExtendedProperties.GetValueOrDefault("isVirtualMachine"), "true", StringComparison.OrdinalIgnoreCase) &&
+                targetState.ExtendedProperties.TryGetValue("proxmoxHostId", out var pveHostId) &&
+                !string.IsNullOrWhiteSpace(pveHostId) &&
+                linkedDevicePairs.Contains(PairKey(pveHostId, existingNodeId)))
+            {
+                continue;
+            }
+
             var best = sightings
                 .Where(s => !string.Equals(s.Device.Device.Id, existingNodeId, StringComparison.OrdinalIgnoreCase))
                 .Where(s => !linkedDevicePairs.Contains(PairKey(s.Device.Device.Id, existingNodeId)))
@@ -1512,9 +1524,12 @@ public sealed partial class DashboardDataService
         var dstTagged = dstIsBridge || dstPort is null ? [] : dstPort.TaggedVlans.Distinct().OrderBy(v => v).ToList();
         var dstUntagged = dstIsBridge || dstPort is null ? [] : dstPort.UntaggedVlans.Distinct().OrderBy(v => v).ToList();
 
+        var isFdbHostEndpoint = protocol.Equals("fdb", StringComparison.OrdinalIgnoreCase) &&
+                                targetInterface.Equals("nic", StringComparison.OrdinalIgnoreCase);
         var isInfraTrunk =
             (srcPort?.Mode is "trunk" or "hybrid" || dstPort?.Mode is "trunk" or "hybrid") &&
             !protocol.Equals("proxmox-bridge", StringComparison.OrdinalIgnoreCase) &&
+            !isFdbHostEndpoint &&
             targetNode is { IsManaged: true };
 
         List<int> combinedVlans;
@@ -1522,6 +1537,13 @@ public sealed partial class DashboardDataService
         {
             // Explicit link VLAN (e.g. proxmox-bridge VM tag or single-host FDB VLAN) is authoritative
             combinedVlans = [explicitVlanId.Value];
+        }
+        else if (isFdbHostEndpoint && srcPort?.Mode is "trunk" or "hybrid")
+        {
+            // Never dump a switch trunk port's full VLAN list (e.g. WAN VLAN 2) onto a single host/VM NIC
+            combinedVlans = dstVlans.Count > 0
+                ? dstVlans
+                : (targetNode?.VlanIds.Distinct().OrderBy(v => v).ToList() ?? []);
         }
         else if (srcIsBridge && !dstIsBridge)
         {
