@@ -1026,4 +1026,74 @@ public sealed class DashboardTests : IDisposable
         var badLink2 = controller.AddTopologyLink(new ManualTopologyLink { SourceDeviceId = "d1", TargetDeviceId = "   " });
         Assert.IsType<BadRequestObjectResult>(badLink2.Result);
     }
+
+    [Fact]
+    public async Task DashboardDataService_PausesAutomaticLoginPollingAfterAuthFailure()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-authblock.db"), new PassThroughSecretProtector());
+        var cred = inv.UpsertCredentialProfile(new CredentialProfile
+        {
+            Id = "cred-ssh-1",
+            Name = "SSH Cred",
+            Protocol = "ssh",
+            SshUsername = "admin"
+            // Intentionally no password or key
+        });
+        var sshHost = inv.UpsertDevice(new ManagedDevice
+        {
+            Id = "ssh-host-1",
+            Name = "linux-srv",
+            Host = "192.0.2.50",
+            DriverType = "ssh",
+            VendorProfile = "generic-posix",
+            CredentialProfileId = cred.Id
+        });
+        var compositeSwitch = inv.UpsertDevice(new ManagedDevice
+        {
+            Id = "sw-combo-1",
+            Name = "CRS326",
+            Host = "192.0.2.51",
+            DriverType = "snmp+ssh",
+            VendorProfile = "mikrotik-routeros",
+            CredentialProfileId = cred.Id
+        });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-authblock.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-authblock.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-authblock.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-authblock.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-authblock.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var now = DateTimeOffset.UtcNow;
+        Assert.True(svc.ShouldPollDevice(sshHost, now));
+
+        // First poll skips SSH (no credentials) and trips the auth-block circuit breaker
+        var state = await svc.PollDeviceAsync(sshHost.Id, CancellationToken.None);
+        Assert.NotNull(state);
+        Assert.True(svc.IsAuthBlocked(sshHost.Id));
+        Assert.Equal("true", state!.ExtendedProperties["authPaused"]);
+
+        // Subsequent automatic poll cycles MUST skip this device completely (no fail2ban retries)
+        Assert.False(svc.ShouldPollDevice(sshHost, now.AddMinutes(5)));
+
+        // snmp+ssh devices still allow SNMP polling even when SSH is auth-blocked
+        svc.MarkAuthBlocked(compositeSwitch.Id);
+        Assert.True(svc.ShouldPollDevice(compositeSwitch, now.AddMinutes(5)));
+
+        // Updating the credential profile clears the auth block so polling can resume
+        svc.ClearAuthBlocksForCredential(cred.Id);
+        Assert.False(svc.IsAuthBlocked(sshHost.Id));
+        Assert.False(svc.IsAuthBlocked(compositeSwitch.Id));
+        Assert.True(svc.ShouldPollDevice(sshHost, now.AddMinutes(6)));
+    }
 }

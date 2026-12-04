@@ -519,4 +519,45 @@ public sealed class DriverTests
         Assert.False(NetworkScanService.IsFritzBoxFingerprint("<html><title>Nginx Welcome</title></html>"));
         Assert.Equal("FRITZ!Repeater 3000 AX", NetworkScanService.ExtractFritzModelFromHtml("<title>FRITZ!Repeater 3000 AX</title>"));
     }
+
+    [Fact]
+    public async Task Drivers_SkipLoginAttemptsWhenCredentialsAreMissing()
+    {
+        var dev = new ManagedDevice { Id = "d-nocred", Name = "linux-box", Host = "192.0.2.10", DriverType = "ssh", VendorProfile = "generic-posix" };
+
+        Assert.False(SshCliDriver.HasSshCredentials(null));
+        Assert.False(SshCliDriver.HasSshCredentials(new CredentialProfile { Name = "empty", SshUsername = "admin" }));
+        Assert.True(SshCliDriver.HasSshCredentials(new CredentialProfile { Name = "pw", SshUsername = "admin", SshPassword = "secret" }));
+        Assert.True(SshCliDriver.HasSshCredentials(new CredentialProfile { Name = "key", SshUsername = "admin", SshPrivateKeyPem = "-----BEGIN OPENSSH PRIVATE KEY-----" }));
+
+        var ssh = new SshCliDriver(new GenericPosixCliProfile());
+        var sshRes = await ssh.PollAsync(dev, null, CancellationToken.None);
+        Assert.False(sshRes.IsOnline);
+        Assert.Equal("no_credentials", sshRes.ExtendedProperties["authStatus"]);
+
+        var opn = new OpnsenseApiDriver();
+        var opnRes = await opn.PollAsync(dev, null, CancellationToken.None);
+        Assert.False(opnRes.IsOnline);
+        Assert.Equal("no_credentials", opnRes.ExtendedProperties["authStatus"]);
+
+        var pve = new ProxmoxApiDriver();
+        var pveRes = await pve.PollAsync(dev, null, CancellationToken.None);
+        Assert.False(pveRes.IsOnline);
+        Assert.Equal("no_credentials", pveRes.ExtendedProperties["authStatus"]);
+    }
+
+    [Fact]
+    public void NetworkScanService_DoesNotAutoAssignSshToGenericHosts()
+    {
+        // Generic Linux/POSIX hosts with port 22 open should NOT get SSH auto-assigned (fail2ban safety)
+        Assert.Equal("ping", NetworkScanService.ResolveSuggestedDriver(false, false, "generic-posix", snmpOpen: false, sshOpen: true));
+        Assert.Equal("snmp", NetworkScanService.ResolveSuggestedDriver(false, false, "generic-posix", snmpOpen: true, sshOpen: true));
+        Assert.Equal("ping", NetworkScanService.ResolveSuggestedDriver(false, false, "avm-fritzbox", snmpOpen: false, sshOpen: true));
+
+        // Known network equipment vendors still get SSH/SNMP+SSH suggested
+        Assert.Equal("snmp+ssh", NetworkScanService.ResolveSuggestedDriver(false, false, "mikrotik-routeros", snmpOpen: true, sshOpen: true));
+        Assert.Equal("ssh", NetworkScanService.ResolveSuggestedDriver(false, false, "mikrotik-routeros", snmpOpen: false, sshOpen: true));
+        Assert.Equal("proxmox-api", NetworkScanService.ResolveSuggestedDriver(true, false, "proxmox", snmpOpen: false, sshOpen: true));
+        Assert.Equal("opnsense-api", NetworkScanService.ResolveSuggestedDriver(false, true, "opnsense", snmpOpen: false, sshOpen: true));
+    }
 }

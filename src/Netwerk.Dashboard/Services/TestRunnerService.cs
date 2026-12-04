@@ -11,6 +11,14 @@ public sealed partial class DashboardDataService
         CancellationToken ct)
     {
         var result = await ExecuteDiagnosticAsync(source, request, ct);
+        if (!result.Success &&
+            !string.Equals(source, "host", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(source) &&
+            IsAuthFailure(result.Summary))
+        {
+            MarkAuthBlocked(source);
+        }
+
         _tests.SaveResult(result);
         _audit.Record(actor, "run_diagnostic", $"{source} -> {request.Target}", result.Summary, result.Success);
         await _telemetry.WriteTestMetricAsync(result, ct);
@@ -35,6 +43,14 @@ public sealed partial class DashboardDataService
         {
             result.Success = false;
             result.Summary = $"Latency {result.LatencyMs:F2} ms exceeded threshold {def.MaxLatencyMs.Value:F2} ms";
+        }
+
+        if (!result.Success &&
+            !string.Equals(def.Source, "host", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(def.Source) &&
+            IsAuthFailure(result.Summary))
+        {
+            MarkAuthBlocked(def.Source);
         }
 
         _tests.SaveResult(result);
@@ -106,6 +122,13 @@ public sealed partial class DashboardDataService
         var defs = _tests.GetDefinitions().Where(d => d.Enabled).ToList();
         foreach (var def in defs)
         {
+            if (!string.Equals(def.Source, "host", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(def.Source) &&
+                IsAuthBlocked(def.Source))
+            {
+                continue;
+            }
+
             if (_lastTestRun.TryGetValue(def.Id, out var last) &&
                 (now - last).TotalSeconds < def.IntervalSeconds)
             {

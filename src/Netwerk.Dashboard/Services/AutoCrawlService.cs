@@ -114,6 +114,14 @@ public sealed partial class DashboardDataService
                     }
 
                     var matchedCred = SelectBestCredentialProfile(h, creds);
+                    var effectiveDriver = h.SuggestedDriver;
+                    if ((effectiveDriver.Equals("ssh", StringComparison.OrdinalIgnoreCase) ||
+                         effectiveDriver.Equals("snmp+ssh", StringComparison.OrdinalIgnoreCase)) &&
+                        !SshCliDriver.HasSshCredentials(matchedCred))
+                    {
+                        effectiveDriver = h.SnmpOpen ? "snmp" : "ping";
+                    }
+
                     var deviceName = BuildDiscoveredDeviceName(h);
 
                     var tags = new List<string> { "auto-crawled" };
@@ -123,7 +131,7 @@ public sealed partial class DashboardDataService
                     {
                         Name = deviceName,
                         Host = h.IpAddress,
-                        DriverType = h.SuggestedDriver,
+                        DriverType = effectiveDriver,
                         VendorProfile = h.SuggestedVendor,
                         SnmpPort = 161,
                         SshPort = h.ProxmoxDetected ? (h.HttpsPort ?? 8006) : (h.OpnsenseDetected ? (h.HttpsPort ?? 443) : 22),
@@ -342,6 +350,13 @@ public sealed partial class DashboardDataService
         if (host.OpnsenseDetected)
         {
             return creds.FirstOrDefault(c => c.Protocol.Equals("opnsense-api", StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (host.SuggestedVendor.Equals("generic-posix", StringComparison.OrdinalIgnoreCase))
+        {
+            return host.SnmpOpen
+                ? creds.FirstOrDefault(c => c.Protocol.StartsWith("snmp", StringComparison.OrdinalIgnoreCase))
+                : null;
         }
 
         return host.SuggestedDriver.ToLowerInvariant() switch

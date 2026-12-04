@@ -39,16 +39,70 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
         SupportsDiagnostics: true,
         SupportsWriteBack: false);
 
+    public static bool HasApiCredentials(CredentialProfile? credentials) =>
+        credentials is not null &&
+        !string.IsNullOrWhiteSpace(credentials.SshUsername) &&
+        !string.IsNullOrWhiteSpace(credentials.SshPassword);
+
     public async Task<DevicePollResult> PollAsync(ManagedDevice device, CredentialProfile? credentials, CancellationToken cancellationToken)
     {
+        if (!HasApiCredentials(credentials))
+        {
+            return new DevicePollResult
+            {
+                DeviceId = device.Id,
+                IsOnline = false,
+                Error = "Proxmox VE API polling skipped: no API token ID/secret configured for this device.",
+                ExtendedProperties = new Dictionary<string, string>
+                {
+                    ["authStatus"] = "no_credentials"
+                },
+                PolledAt = DateTimeOffset.UtcNow
+            };
+        }
+
         IsBusy = true;
         var sw = Stopwatch.StartNew();
         try
         {
             using var client = CreateHttpClient(device, credentials);
-            var versionJson = await GetJsonSafeAsync(client, "/api2/json/version", cancellationToken);
-            var nodesJson = await GetJsonSafeAsync(client, "/api2/json/nodes", cancellationToken);
-            var clusterJson = await GetJsonSafeAsync(client, "/api2/json/cluster/status", cancellationToken);
+            var (versionJson, versionStatus, versionErr) = await GetJsonWithStatusAsync(client, "/api2/json/version", cancellationToken);
+            if (versionStatus is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            {
+                sw.Stop();
+                return new DevicePollResult
+                {
+                    DeviceId = device.Id,
+                    IsOnline = true,
+                    LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                    Error = $"Proxmox VE API authentication failed ({(int)versionStatus}): check API Token ID/Secret.",
+                    ExtendedProperties = new Dictionary<string, string>
+                    {
+                        ["authStatus"] = "permission_denied",
+                        ["authError"] = versionErr ?? $"HTTP {(int)versionStatus}"
+                    },
+                    PolledAt = DateTimeOffset.UtcNow
+                };
+            }
+
+            var (nodesJson, nodesStatus, nodesErr) = await GetJsonWithStatusAsync(client, "/api2/json/nodes", cancellationToken);
+            if (versionJson is null && nodesStatus is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            {
+                sw.Stop();
+                return new DevicePollResult
+                {
+                    DeviceId = device.Id,
+                    IsOnline = true,
+                    LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                    Error = $"Proxmox VE API authentication failed ({(int)nodesStatus}): check API Token ID/Secret.",
+                    ExtendedProperties = new Dictionary<string, string>
+                    {
+                        ["authStatus"] = "permission_denied",
+                        ["authError"] = nodesErr ?? $"HTTP {(int)nodesStatus}"
+                    },
+                    PolledAt = DateTimeOffset.UtcNow
+                };
+            }
 
             if (versionJson is null && nodesJson is null)
             {
@@ -56,10 +110,12 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
                 {
                     DeviceId = device.Id,
                     IsOnline = false,
-                    Error = "Proxmox VE API unreachable or authentication failed (check API Token ID/Secret and port 8006).",
+                    Error = $"Proxmox VE API unreachable ({nodesErr ?? versionErr ?? "no response"}).",
                     PolledAt = DateTimeOffset.UtcNow
                 };
             }
+
+            var clusterJson = await GetJsonSafeAsync(client, "/api2/json/cluster/status", cancellationToken);
 
             sw.Stop();
             var result = new DevicePollResult
@@ -358,19 +414,28 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
 
     private static async Task<(string? Body, string? Error)> GetJsonWithErrorAsync(HttpClient client, string path, CancellationToken ct)
     {
+        var (body, _, err) = await GetJsonWithStatusAsync(client, path, ct);
+        return (body, err);
+    }
+
+    private static async Task<(string? Body, System.Net.HttpStatusCode? StatusCode, string? Error)> GetJsonWithStatusAsync(
+        HttpClient client,
+        string path,
+        CancellationToken ct)
+    {
         try
         {
             using var resp = await client.GetAsync(path, ct);
             if (!resp.IsSuccessStatusCode)
             {
-                return (null, $"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+                return (null, resp.StatusCode, $"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
             }
 
-            return (await resp.Content.ReadAsStringAsync(ct), null);
+            return (await resp.Content.ReadAsStringAsync(ct), resp.StatusCode, null);
         }
         catch (Exception ex)
         {
-            return (null, ex.Message);
+            return (null, null, ex.Message);
         }
     }
 

@@ -203,18 +203,6 @@ public sealed partial class NetworkScanService
                          (sysDescr?.Contains("FRITZ!", StringComparison.OrdinalIgnoreCase) ?? false) ||
                          (hostname?.Contains("fritz", StringComparison.OrdinalIgnoreCase) ?? false));
 
-        var suggestedDriver = proxmoxDetected
-            ? "proxmox-api"
-            : opnsenseDetected
-                ? "opnsense-api"
-                : (snmpOpen, sshOpen) switch
-                {
-                    (true, true) => "snmp+ssh",
-                    (true, false) => "snmp",
-                    (false, true) => "ssh",
-                    _ => "ping"
-                };
-
         var suggestedVendor = proxmoxDetected
             ? "proxmox"
             : opnsenseDetected
@@ -228,6 +216,8 @@ public sealed partial class NetworkScanService
                             : isMikroTik
                                 ? "mikrotik-routeros"
                                 : "generic-posix";
+
+        var suggestedDriver = ResolveSuggestedDriver(proxmoxDetected, opnsenseDetected, suggestedVendor, snmpOpen, sshOpen);
 
         return new DiscoveredHostDto
         {
@@ -245,6 +235,41 @@ public sealed partial class NetworkScanService
             SuggestedDriver = suggestedDriver,
             SuggestedVendor = suggestedVendor,
             AlreadyManaged = alreadyManaged
+        };
+    }
+
+    public static string ResolveSuggestedDriver(
+        bool proxmoxDetected,
+        bool opnsenseDetected,
+        string suggestedVendor,
+        bool snmpOpen,
+        bool sshOpen)
+    {
+        if (proxmoxDetected)
+        {
+            return "proxmox-api";
+        }
+
+        if (opnsenseDetected)
+        {
+            return "opnsense-api";
+        }
+
+        // Do not auto-assign SSH polling to unidentified/generic hosts (prevents fail2ban lockouts on regular servers/VMs).
+        var isKnownSshVendor = suggestedVendor.Equals("mikrotik-routeros", StringComparison.OrdinalIgnoreCase) ||
+                               suggestedVendor.Equals("netgear", StringComparison.OrdinalIgnoreCase) ||
+                               suggestedVendor.Equals("zyxel-ap", StringComparison.OrdinalIgnoreCase);
+        if (!isKnownSshVendor)
+        {
+            return snmpOpen ? "snmp" : "ping";
+        }
+
+        return (snmpOpen, sshOpen) switch
+        {
+            (true, true) => "snmp+ssh",
+            (true, false) => "snmp",
+            (false, true) => "ssh",
+            _ => "ping"
         };
     }
 

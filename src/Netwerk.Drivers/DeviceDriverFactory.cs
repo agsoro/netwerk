@@ -25,8 +25,31 @@ public sealed class CompositeSnmpSshDriver : INetworkDeviceDriver, IConfigBackup
         SupportsDiagnostics: true,
         SupportsWriteBack: false);
 
-    public async Task<DevicePollResult> PollAsync(ManagedDevice device, CredentialProfile? credentials, CancellationToken cancellationToken)
+    public Task<DevicePollResult> PollAsync(ManagedDevice device, CredentialProfile? credentials, CancellationToken cancellationToken) =>
+        PollAsync(device, credentials, cancellationToken, skipSsh: false);
+
+    public async Task<DevicePollResult> PollAsync(
+        ManagedDevice device,
+        CredentialProfile? credentials,
+        CancellationToken cancellationToken,
+        bool skipSsh)
     {
+        var shouldRunSsh = !skipSsh && SshCliDriver.HasSshCredentials(credentials);
+        if (!shouldRunSsh)
+        {
+            var snmpOnly = await _snmp.PollAsync(device, credentials, cancellationToken);
+            if (skipSsh)
+            {
+                snmpOnly.ExtendedProperties["sshStatus"] = "auth_paused";
+            }
+            else if (!SshCliDriver.HasSshCredentials(credentials))
+            {
+                snmpOnly.ExtendedProperties["sshStatus"] = "no_credentials";
+            }
+
+            return snmpOnly;
+        }
+
         var snmpTask = _snmp.PollAsync(device, credentials, cancellationToken);
         var sshTask = _ssh.PollAsync(device, credentials, cancellationToken);
         await Task.WhenAll(snmpTask, sshTask);

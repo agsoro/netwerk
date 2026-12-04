@@ -22,26 +22,82 @@ public sealed partial class OpnsenseApiDriver : INetworkDeviceDriver, IConfigBac
         SupportsDiagnostics: true,
         SupportsWriteBack: false);
 
+    public static bool HasApiCredentials(CredentialProfile? credentials) =>
+        credentials is not null &&
+        !string.IsNullOrWhiteSpace(credentials.SshUsername) &&
+        !string.IsNullOrWhiteSpace(credentials.SshPassword);
+
     public async Task<DevicePollResult> PollAsync(ManagedDevice device, CredentialProfile? credentials, CancellationToken cancellationToken)
     {
+        if (!HasApiCredentials(credentials))
+        {
+            return new DevicePollResult
+            {
+                DeviceId = device.Id,
+                IsOnline = false,
+                Error = "OPNsense API polling skipped: no API key/secret configured for this device.",
+                ExtendedProperties = new Dictionary<string, string>
+                {
+                    ["authStatus"] = "no_credentials"
+                },
+                PolledAt = DateTimeOffset.UtcNow
+            };
+        }
+
         IsBusy = true;
         var sw = Stopwatch.StartNew();
         try
         {
             using var client = CreateHttpClient(device, credentials);
 
-            var fwJson = await GetJsonSafeAsync(client, "/api/core/firmware/status", cancellationToken);
+            var (fwJson, fwStatus, fwErr) = await GetJsonWithStatusAsync(client, "/api/core/firmware/status", cancellationToken);
             if (fwJson is null)
             {
+                if (fwStatus is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                {
+                    sw.Stop();
+                    return new DevicePollResult
+                    {
+                        DeviceId = device.Id,
+                        IsOnline = true,
+                        LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                        Error = $"OPNsense API authentication failed ({(int)fwStatus}): check API key/secret.",
+                        ExtendedProperties = new Dictionary<string, string>
+                        {
+                            ["authStatus"] = "permission_denied",
+                            ["authError"] = fwErr ?? $"HTTP {(int)fwStatus}"
+                        },
+                        PolledAt = DateTimeOffset.UtcNow
+                    };
+                }
+
                 // Fallback reachability check via systemInformation in case firmware endpoint is restricted
-                var sysCheck = await GetJsonSafeAsync(client, "/api/diagnostics/system/systemInformation", cancellationToken);
+                var (sysCheck, sysStatus, sysErr) = await GetJsonWithStatusAsync(client, "/api/diagnostics/system/systemInformation", cancellationToken);
                 if (sysCheck is null)
                 {
+                    if (sysStatus is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                    {
+                        sw.Stop();
+                        return new DevicePollResult
+                        {
+                            DeviceId = device.Id,
+                            IsOnline = true,
+                            LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                            Error = $"OPNsense API authentication failed ({(int)sysStatus}): check API key/secret.",
+                            ExtendedProperties = new Dictionary<string, string>
+                            {
+                                ["authStatus"] = "permission_denied",
+                                ["authError"] = sysErr ?? $"HTTP {(int)sysStatus}"
+                            },
+                            PolledAt = DateTimeOffset.UtcNow
+                        };
+                    }
+
                     return new DevicePollResult
                     {
                         DeviceId = device.Id,
                         IsOnline = false,
-                        Error = "OPNsense API unreachable or authentication failed (check API key/secret & HTTPS port).",
+                        Error = $"OPNsense API unreachable ({sysErr ?? fwErr ?? "no response"}).",
                         PolledAt = DateTimeOffset.UtcNow
                     };
                 }
@@ -205,19 +261,28 @@ public sealed partial class OpnsenseApiDriver : INetworkDeviceDriver, IConfigBac
 
     private static async Task<string?> GetJsonSafeAsync(HttpClient client, string path, CancellationToken ct)
     {
+        var (body, _, _) = await GetJsonWithStatusAsync(client, path, ct);
+        return body;
+    }
+
+    private static async Task<(string? Body, System.Net.HttpStatusCode? StatusCode, string? Error)> GetJsonWithStatusAsync(
+        HttpClient client,
+        string path,
+        CancellationToken ct)
+    {
         try
         {
             using var resp = await client.GetAsync(path, ct);
             if (!resp.IsSuccessStatusCode)
             {
-                return null;
+                return (null, resp.StatusCode, $"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
             }
 
-            return await resp.Content.ReadAsStringAsync(ct);
+            return (await resp.Content.ReadAsStringAsync(ct), resp.StatusCode, null);
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            return (null, null, ex.Message);
         }
     }
 

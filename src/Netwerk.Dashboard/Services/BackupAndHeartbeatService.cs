@@ -119,6 +119,11 @@ public sealed partial class DashboardDataService
         catch (Exception ex)
         {
             _audit.Record(triggeredBy, "config_backup", device.Name, ex.Message, false);
+            if (IsAuthFailure(ex.Message))
+            {
+                MarkAuthBlocked(device.Id);
+            }
+
             if (IsRegularHost(device) && IsAuthFailure(ex.Message))
             {
                 if (_alarms.Clear(orig, "backup_failed") > 0)
@@ -166,6 +171,19 @@ public sealed partial class DashboardDataService
             var st = GetDeviceState(device.Id);
             var isProxmoxVm = st?.ExtendedProperties.GetValueOrDefault("isVirtualMachine") == "true";
             if (IsRegularHost(device) && !isProxmoxVm)
+            {
+                continue;
+            }
+
+            if (IsAuthBlocked(device.Id) && !isProxmoxVm)
+            {
+                continue;
+            }
+
+            if (isProxmoxVm &&
+                st?.ExtendedProperties.TryGetValue("proxmoxHostId", out var pveHostId) == true &&
+                !string.IsNullOrWhiteSpace(pveHostId) &&
+                IsAuthBlocked(pveHostId))
             {
                 continue;
             }

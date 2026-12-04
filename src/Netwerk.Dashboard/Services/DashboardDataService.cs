@@ -23,6 +23,7 @@ public sealed partial class DashboardDataService
 
     private readonly ConcurrentDictionary<string, DeviceRuntimeState> _states = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTestRun = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _authBlockedDevices = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _snapshotLock = new();
     private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
     private long _totalPolls;
@@ -151,9 +152,32 @@ public sealed partial class DashboardDataService
         return st;
     }
 
+    public bool IsAuthBlocked(string deviceId) => _authBlockedDevices.ContainsKey(deviceId);
+
+    public void MarkAuthBlocked(string deviceId) => _authBlockedDevices[deviceId] = DateTimeOffset.UtcNow;
+
+    public void ClearAuthBlock(string deviceId) => _authBlockedDevices.TryRemove(deviceId, out _);
+
+    public void ClearAuthBlocksForCredential(string credentialProfileId)
+    {
+        if (string.IsNullOrWhiteSpace(credentialProfileId))
+        {
+            return;
+        }
+
+        foreach (var device in _inventory.GetDevices())
+        {
+            if (string.Equals(device.CredentialProfileId, credentialProfileId, StringComparison.OrdinalIgnoreCase))
+            {
+                _authBlockedDevices.TryRemove(device.Id, out _);
+            }
+        }
+    }
+
     public void RemoveDeviceState(string deviceId)
     {
         _states.TryRemove(deviceId, out _);
+        _authBlockedDevices.TryRemove(deviceId, out _);
         InvalidateComputedCaches();
     }
 
@@ -161,6 +185,7 @@ public sealed partial class DashboardDataService
     {
         var result = _inventory.ClearAllDevicesAndLinks();
         _states.Clear();
+        _authBlockedDevices.Clear();
         InvalidateComputedCaches();
         _sse.Broadcast("device", new { cleared = true });
         _sse.Broadcast("poll_cycle_complete", new
@@ -545,7 +570,11 @@ public sealed partial class DashboardDataService
         DeduplicateSecondaryIpDevices();
     }
 
-    public async Task<DeviceRuntimeState?> PollDeviceAsync(string deviceId, CancellationToken ct, bool runPostProcess = true)
+    public async Task<DeviceRuntimeState?> PollDeviceAsync(
+        string deviceId,
+        CancellationToken ct,
+        bool runPostProcess = true,
+        bool isManual = false)
     {
         var device = _inventory.GetDevice(deviceId);
         if (device is null)
@@ -553,11 +582,40 @@ public sealed partial class DashboardDataService
             return null;
         }
 
+        if (isManual)
+        {
+            ClearAuthBlock(device.Id);
+        }
+
         var creds = _inventory.GetCredentialProfile(device.CredentialProfileId);
         var driver = _driverFactory.CreateDriver(device.DriverType, device.VendorProfile);
-        var poll = await driver.PollAsync(device, creds, ct);
+        var skipSsh = !isManual && IsAuthBlocked(device.Id);
+        var poll = driver is CompositeSnmpSshDriver composite
+            ? await composite.PollAsync(device, creds, ct, skipSsh)
+            : await driver.PollAsync(device, creds, ct);
 
         Interlocked.Increment(ref _totalPolls);
+
+        var authStatus = poll.ExtendedProperties.GetValueOrDefault("authStatus");
+        var isAuthBlockedOutcome = IsAuthFailure(poll.Error, poll.ExtendedProperties) ||
+                                   string.Equals(authStatus, "no_credentials", StringComparison.OrdinalIgnoreCase);
+        if (isAuthBlockedOutcome)
+        {
+            if (_authBlockedDevices.TryAdd(device.Id, DateTimeOffset.UtcNow))
+            {
+                Log.Warning(
+                    "Poller",
+                    $"Pausing automatic login polling for {device.Name} ({device.Host}) after authentication failure ({poll.Error ?? authStatus}) to prevent fail2ban lockout. Update credentials or trigger a manual poll to retry.");
+            }
+
+            poll.ExtendedProperties["authPaused"] = "true";
+        }
+        else if (poll.IsOnline &&
+                 string.IsNullOrWhiteSpace(poll.Error) &&
+                 !string.Equals(poll.ExtendedProperties.GetValueOrDefault("sshStatus"), "auth_paused", StringComparison.OrdinalIgnoreCase))
+        {
+            _authBlockedDevices.TryRemove(device.Id, out _);
+        }
 
         var caps = driver.GetCapabilities();
         var prev = _states.GetValueOrDefault(device.Id);
@@ -1250,6 +1308,14 @@ public sealed partial class DashboardDataService
 
     public bool ShouldPollDevice(ManagedDevice device, DateTimeOffset now)
     {
+        // Never retry automatic logins after an auth failure (prevents fail2ban bans).
+        // snmp+ssh devices still poll SNMP while skipping the SSH half.
+        if (IsAuthBlocked(device.Id) &&
+            !device.DriverType.Equals("snmp+ssh", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
         if (!_states.TryGetValue(device.Id, out var prev) || !prev.LastPolledAt.HasValue)
         {
             return true;

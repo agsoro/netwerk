@@ -27,8 +27,28 @@ public sealed class SshCliDriver : INetworkDeviceDriver, IConfigBackupDriver, IN
         SupportsDiagnostics: true,
         SupportsWriteBack: false);
 
+    public static bool HasSshCredentials(CredentialProfile? credentials) =>
+        credentials is not null &&
+        (!string.IsNullOrWhiteSpace(credentials.SshPrivateKeyPem) ||
+         !string.IsNullOrEmpty(credentials.SshPassword));
+
     public async Task<DevicePollResult> PollAsync(ManagedDevice device, CredentialProfile? credentials, CancellationToken cancellationToken)
     {
+        if (!HasSshCredentials(credentials))
+        {
+            return new DevicePollResult
+            {
+                DeviceId = device.Id,
+                IsOnline = false,
+                Error = "SSH polling skipped: no SSH credentials configured for this device.",
+                ExtendedProperties = new Dictionary<string, string>
+                {
+                    ["authStatus"] = "no_credentials"
+                },
+                PolledAt = DateTimeOffset.UtcNow
+            };
+        }
+
         IsBusy = true;
         var sw = Stopwatch.StartNew();
         try
@@ -130,6 +150,11 @@ public sealed class SshCliDriver : INetworkDeviceDriver, IConfigBackupDriver, IN
 
     public async Task<string> ExportRunningConfigAsync(ManagedDevice device, CredentialProfile? credentials, CancellationToken cancellationToken)
     {
+        if (!HasSshCredentials(credentials))
+        {
+            throw new InvalidOperationException("SSH backup skipped: no SSH credentials configured for this device.");
+        }
+
         return await Task.Run(() =>
         {
             using var client = CreateClient(device, credentials);
@@ -146,6 +171,21 @@ public sealed class SshCliDriver : INetworkDeviceDriver, IConfigBackupDriver, IN
 
     public async Task<NetworkTestResult> RunDiagnosticAsync(ManagedDevice device, CredentialProfile? credentials, DiagnosticRequest request, CancellationToken cancellationToken)
     {
+        if (!HasSshCredentials(credentials))
+        {
+            return new NetworkTestResult
+            {
+                TestName = $"{device.Name} -> {request.Target}",
+                TestType = "ssh-ping",
+                Source = device.Id,
+                Target = request.Target,
+                Success = false,
+                PacketLossPercent = 100,
+                Summary = "SSH diagnostic skipped: no SSH credentials configured for this device.",
+                ExecutedAt = DateTimeOffset.UtcNow
+            };
+        }
+
         try
         {
             return await Task.Run(() =>
@@ -226,7 +266,7 @@ public sealed class SshCliDriver : INetworkDeviceDriver, IConfigBackupDriver, IN
 
         if (authMethods.Count == 0)
         {
-            authMethods.Add(new PasswordAuthenticationMethod(user, string.Empty));
+            throw new InvalidOperationException("No SSH authentication credentials configured.");
         }
 
         var connInfo = new ConnectionInfo(device.Host, port, user, [.. authMethods])

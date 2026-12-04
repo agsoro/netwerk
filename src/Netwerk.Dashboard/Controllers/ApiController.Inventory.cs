@@ -58,6 +58,7 @@ public sealed partial class ApiController
         }
 
         var saved = _data.Inventory.UpsertDevice(device);
+        _data.ClearAuthBlock(saved.Id);
         _data.InvalidateComputedCaches();
         _data.Audit.Record(idt.User, "upsert_device", saved.Name, $"Host={saved.Host}, Driver={saved.DriverType}");
         _data.Sse.Broadcast("device", new { id = saved.Id, name = saved.Name, action = "upsert" });
@@ -112,7 +113,7 @@ public sealed partial class ApiController
             return ForbiddenResult();
         }
 
-        var st = await _data.PollDeviceAsync(id, ct);
+        var st = await _data.PollDeviceAsync(id, ct, isManual: true);
         if (st is null)
         {
             return NotFound();
@@ -233,6 +234,7 @@ public sealed partial class ApiController
         }
 
         var saved = _data.Inventory.UpsertCredentialProfile(profile);
+        _data.ClearAuthBlocksForCredential(saved.Id);
         _data.Audit.Record(idt.User, "upsert_credential", saved.Name, $"Protocol={saved.Protocol}");
         return Ok(new CredentialProfileSummaryDto
         {
