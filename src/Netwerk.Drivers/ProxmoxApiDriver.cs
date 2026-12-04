@@ -19,6 +19,9 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
     [GeneratedRegex(@"\btag=(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex VlanTagRegex();
 
+    [GeneratedRegex(@"\btrunks=([0-9;\-,]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex TrunksRegex();
+
     [GeneratedRegex(@"\bip=(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex StaticIpRegex();
 
@@ -533,6 +536,8 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
         }
 
         var idx = 1;
+        var bridgePortToBridge = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var item in data.EnumerateArray())
         {
             if (!TryGetString(item, "iface", out var ifaceName) || ifaceName.Equals("lo", StringComparison.OrdinalIgnoreCase))
@@ -543,16 +548,11 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
             var type = TryGetString(item, "type", out var t) ? t : "eth";
             var active = TryGetLong(item, "active", out var act) && act == 1;
             var comments = TryGetString(item, "comments", out var c) ? c.Trim() : null;
-            var bridgePorts = TryGetString(item, "bridge_ports", out var bp) ? bp : null;
-
-            var iface = new DeviceInterface
-            {
-                IfIndex = idx++,
-                Name = ifaceName,
-                Description = !string.IsNullOrWhiteSpace(comments) ? comments : (!string.IsNullOrWhiteSpace(bridgePorts) ? $"{type} ({bridgePorts})" : type),
-                AdminStatus = active ? "up" : "down",
-                OperStatus = active ? "up" : "down"
-            };
+            var bridgePorts = TryGetString(item, "bridge_ports", out var bp) ? bp.Trim() : null;
+            var bridgeVlanAware = (TryGetLong(item, "bridge_vlan_aware", out var bva) && bva == 1) ||
+                                  (TryGetString(item, "bridge_vlan_aware", out var bvaStr) &&
+                                   (bvaStr.Equals("yes", StringComparison.OrdinalIgnoreCase) || bvaStr.Equals("true", StringComparison.OrdinalIgnoreCase)));
+            var bridgeVids = TryGetString(item, "bridge_vids", out var bv) ? bv.Trim() : null;
 
             int? vlanId = null;
             if (TryGetString(item, "vlan-id", out var vidStr) && int.TryParse(vidStr, out var parsedVid))
@@ -564,9 +564,92 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
                 vlanId = MikroTikRouterOsCliProfile.ExtractVlanIdFromInterfaceName(ifaceName);
             }
 
+            var isBridge = type.Equals("bridge", StringComparison.OrdinalIgnoreCase) ||
+                           type.Equals("OVSBridge", StringComparison.OrdinalIgnoreCase) ||
+                           ifaceName.StartsWith("vmbr", StringComparison.OrdinalIgnoreCase);
+
+            var descParts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(comments))
+            {
+                descParts.Add(comments);
+            }
+            else if (!string.IsNullOrWhiteSpace(bridgePorts))
+            {
+                descParts.Add($"{type} ({bridgePorts})");
+            }
+            else
+            {
+                descParts.Add(type);
+            }
+
+            if (isBridge && bridgeVlanAware)
+            {
+                descParts.Add(string.IsNullOrWhiteSpace(bridgeVids) ? "vlan-aware" : $"vlan-aware vids={bridgeVids}");
+                target.ExtendedProperties[$"bridge.{ifaceName}.vlanAware"] = "true";
+                if (!string.IsNullOrWhiteSpace(bridgeVids))
+                {
+                    target.ExtendedProperties[$"bridge.{ifaceName}.vids"] = bridgeVids;
+                }
+            }
+
+            var iface = new DeviceInterface
+            {
+                IfIndex = idx++,
+                Name = ifaceName,
+                Description = string.Join(" | ", descParts),
+                AdminStatus = active ? "up" : "down",
+                OperStatus = active ? "up" : "down",
+                MediaType = ClassifyProxmoxMediaType(ifaceName, type, comments, vlanId.HasValue)
+            };
+
+            if (isBridge && !string.IsNullOrWhiteSpace(bridgePorts))
+            {
+                foreach (var slave in bridgePorts.Split([' ', ',', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (!slave.Equals("none", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bridgePortToBridge[slave] = ifaceName;
+                    }
+                }
+            }
+
+            if (isBridge && bridgeVlanAware && !string.IsNullOrWhiteSpace(bridgeVids))
+            {
+                var expandedVids = ExpandVlanSpec(bridgeVids, maxCount: 65);
+                if (expandedVids.Count is > 0 and <= 64)
+                {
+                    foreach (var vid in expandedVids)
+                    {
+                        if (!iface.TaggedVlans.Contains(vid))
+                        {
+                            iface.TaggedVlans.Add(vid);
+                        }
+
+                        if (!target.Vlans.Any(v => v.VlanId == vid && v.InterfaceName.Equals(ifaceName, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            target.Vlans.Add(new PortVlanMembership
+                            {
+                                DeviceId = device.Id,
+                                DeviceName = device.Name,
+                                VlanId = vid,
+                                VlanName = $"VLAN {vid}",
+                                InterfaceName = ifaceName,
+                                Mode = "trunk",
+                                IsTagged = true,
+                                IsPvid = false
+                            });
+                        }
+                    }
+                }
+            }
+
             if (vlanId.HasValue)
             {
-                iface.TaggedVlans.Add(vlanId.Value);
+                if (!iface.TaggedVlans.Contains(vlanId.Value))
+                {
+                    iface.TaggedVlans.Add(vlanId.Value);
+                }
+
                 var rawParent = TryGetString(item, "vlan-raw-device", out var p) ? p : ifaceName;
                 target.Vlans.Add(new PortVlanMembership
                 {
@@ -597,6 +680,91 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
 
             target.Interfaces.Add(iface);
         }
+
+        // Link physical slave NICs (and bonds) to their parent vmbr* bridge
+        foreach (var iface in target.Interfaces)
+        {
+            if (bridgePortToBridge.TryGetValue(iface.Name, out var bridgeName))
+            {
+                iface.BridgeName = bridgeName;
+            }
+        }
+    }
+
+    private static string ClassifyProxmoxMediaType(string ifaceName, string type, string? comments, bool isVlanSubinterface)
+    {
+        var lowerType = type.Trim().ToLowerInvariant();
+        var lowerName = ifaceName.Trim().ToLowerInvariant();
+
+        if (isVlanSubinterface ||
+            lowerType is "bridge" or "ovsbridge" or "vlan" or "ovsintport" or "alias" ||
+            lowerName.StartsWith("vmbr", StringComparison.Ordinal) ||
+            lowerName.StartsWith("br", StringComparison.Ordinal) ||
+            lowerName.StartsWith("vlan", StringComparison.Ordinal) ||
+            lowerName.StartsWith("veth", StringComparison.Ordinal) ||
+            lowerName.StartsWith("tap", StringComparison.Ordinal) ||
+            lowerName.StartsWith("fwbr", StringComparison.Ordinal) ||
+            lowerName.StartsWith("fwpr", StringComparison.Ordinal) ||
+            lowerName.StartsWith("fwln", StringComparison.Ordinal) ||
+            lowerName.StartsWith("wg", StringComparison.Ordinal) ||
+            lowerName.StartsWith("tun", StringComparison.Ordinal))
+        {
+            return "virtual";
+        }
+
+        if (lowerType is "bond" or "ovsbond" || lowerName.StartsWith("bond", StringComparison.Ordinal))
+        {
+            return "lag";
+        }
+
+        var combined = $"{lowerName} {comments?.ToLowerInvariant() ?? string.Empty}";
+        if (combined.Contains("sfp", StringComparison.Ordinal) ||
+            combined.Contains("qsfp", StringComparison.Ordinal) ||
+            combined.Contains("fiber", StringComparison.Ordinal) ||
+            combined.Contains("optical", StringComparison.Ordinal))
+        {
+            return "fiber";
+        }
+
+        return "copper";
+    }
+
+    private static List<int> ExpandVlanSpec(string spec, int maxCount = 256)
+    {
+        var result = new List<int>();
+        var seen = new HashSet<int>();
+        foreach (var token in spec.Split([';', ',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var dash = token.IndexOf('-');
+            if (dash > 0 && dash < token.Length - 1 &&
+                int.TryParse(token[..dash], out var start) &&
+                int.TryParse(token[(dash + 1)..], out var end))
+            {
+                var lo = Math.Max(1, Math.Min(start, end));
+                var hi = Math.Min(4094, Math.Max(start, end));
+                for (var v = lo; v <= hi; v++)
+                {
+                    if (seen.Add(v))
+                    {
+                        result.Add(v);
+                        if (result.Count >= maxCount)
+                        {
+                            return result;
+                        }
+                    }
+                }
+            }
+            else if (int.TryParse(token, out var single) && single is >= 1 and <= 4094 && seen.Add(single))
+            {
+                result.Add(single);
+                if (result.Count >= maxCount)
+                {
+                    return result;
+                }
+            }
+        }
+
+        return result;
     }
 
     public static void ParseGuests(string json, string propertyKey, DevicePollResult target)
@@ -789,6 +957,23 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
                     if (!guest.VlanIds.Contains(vid))
                     {
                         guest.VlanIds.Add(vid);
+                    }
+                }
+
+                var trunksMatch = TrunksRegex().Match(val);
+                if (trunksMatch.Success)
+                {
+                    foreach (var trunkVid in ExpandVlanSpec(trunksMatch.Groups[1].Value, maxCount: 256))
+                    {
+                        if (!nic.TrunkVlans.Contains(trunkVid))
+                        {
+                            nic.TrunkVlans.Add(trunkVid);
+                        }
+
+                        if (!guest.VlanIds.Contains(trunkVid))
+                        {
+                            guest.VlanIds.Add(trunkVid);
+                        }
                     }
                 }
 

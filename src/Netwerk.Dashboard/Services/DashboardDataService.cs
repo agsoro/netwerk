@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Netwerk.Core;
 using Netwerk.Drivers;
 using Netwerk.Storage;
@@ -26,6 +27,26 @@ public sealed partial class DashboardDataService
     private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
     private long _totalPolls;
     private DateTimeOffset? _lastPollCycleAt;
+    private long _lastPollDurationMs;
+    private int _lastPollErrorCount;
+    private volatile bool _configRestartRequired;
+
+    internal volatile TopologyGraphDto? _cachedFullTopology;
+    internal volatile NetworksOverviewDto? _cachedNetworks;
+    internal volatile HierarchyOverviewDto? _cachedHierarchy;
+
+    public bool ConfigRestartRequired
+    {
+        get => _configRestartRequired;
+        set => _configRestartRequired = value;
+    }
+
+    internal void InvalidateComputedCaches()
+    {
+        _cachedFullTopology = null;
+        _cachedNetworks = null;
+        _cachedHierarchy = null;
+    }
 
     public InventoryStore Inventory => _inventory;
     public AlarmStore Alarms => _alarms;
@@ -72,16 +93,22 @@ public sealed partial class DashboardDataService
     {
         foreach (var device in _inventory.GetDevices())
         {
-            var (ifaces, vlans, neighbors) = _inventory.GetDeviceSnapshot(device.Id);
+            var snap = _inventory.GetFullDeviceSnapshot(device.Id);
             _states[device.Id] = new DeviceRuntimeState
             {
                 Device = device,
-                Interfaces = ifaces,
-                Vlans = vlans,
-                Neighbors = neighbors,
-                InterfaceCount = ifaces.Count,
-                InterfacesUp = ifaces.Count(i => i.OperStatus.Equals("up", StringComparison.OrdinalIgnoreCase)),
-                VlanCount = vlans.Select(v => v.VlanId).Distinct().Count()
+                Interfaces = snap.Interfaces,
+                Vlans = snap.Vlans,
+                Neighbors = snap.Neighbors,
+                IpAddresses = snap.IpAddresses,
+                MacTable = snap.MacTable,
+                ArpTable = snap.ArpTable,
+                ProxmoxGuests = snap.ProxmoxGuests,
+                DhcpHosts = snap.DhcpHosts,
+                Routes = snap.Routes,
+                InterfaceCount = snap.Interfaces.Count,
+                InterfacesUp = snap.Interfaces.Count(i => i.OperStatus.Equals("up", StringComparison.OrdinalIgnoreCase)),
+                VlanCount = snap.Vlans.Select(v => v.VlanId).Distinct().Count()
             };
         }
     }
@@ -124,17 +151,401 @@ public sealed partial class DashboardDataService
         return st;
     }
 
-    public void RemoveDeviceState(string deviceId) => _states.TryRemove(deviceId, out _);
+    public void RemoveDeviceState(string deviceId)
+    {
+        _states.TryRemove(deviceId, out _);
+        InvalidateComputedCaches();
+    }
 
     public (int DevicesRemoved, int LinksRemoved) ClearAllDevices()
     {
         var result = _inventory.ClearAllDevicesAndLinks();
         _states.Clear();
+        InvalidateComputedCaches();
         _sse.Broadcast("device", new { cleared = true });
+        _sse.Broadcast("poll_cycle_complete", new
+        {
+            totalDevices = 0,
+            onlineDevices = 0,
+            durationMs = 0L,
+            completedAt = DateTimeOffset.UtcNow
+        });
         return result;
     }
 
-    public async Task<DeviceRuntimeState?> PollDeviceAsync(string deviceId, CancellationToken ct)
+    public static DeviceSummaryDto ToDeviceSummary(DeviceRuntimeState s) => new()
+    {
+        Device = s.Device,
+        IsOnline = s.IsOnline,
+        LatencyMs = s.LatencyMs,
+        SysDescr = s.SysDescr,
+        Model = s.Model,
+        FirmwareVersion = s.FirmwareVersion,
+        UptimeSeconds = s.UptimeSeconds,
+        CpuLoadPercent = s.CpuLoadPercent,
+        MemoryUsagePercent = s.MemoryUsagePercent,
+        TemperatureCelsius = s.TemperatureCelsius,
+        InterfaceCount = s.InterfaceCount,
+        InterfacesUp = s.InterfacesUp,
+        VlanCount = s.VlanCount,
+        TotalRxBps = s.Interfaces.Sum(i => i.RxBps ?? 0),
+        TotalTxBps = s.Interfaces.Sum(i => i.TxBps ?? 0),
+        LastPolledAt = s.LastPolledAt,
+        LastError = s.LastError
+    };
+
+    public IReadOnlyList<DeviceSummaryDto> GetDeviceSummaries(
+        string? site = null,
+        string? status = null,
+        string? vendor = null,
+        string? q = null)
+    {
+        IEnumerable<DeviceRuntimeState> query = GetDeviceStates();
+
+        if (!string.IsNullOrWhiteSpace(site))
+        {
+            var siteFilter = site.Trim();
+            query = query.Where(s => string.Equals(s.Device.Site, siteFilter, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            var statusFilter = status.Trim().ToLowerInvariant();
+            query = statusFilter switch
+            {
+                "online" => query.Where(s => s.IsOnline),
+                "offline" => query.Where(s => !s.IsOnline),
+                "disabled" => query.Where(s => !s.Device.Enabled),
+                _ => query
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(vendor))
+        {
+            var vendorFilter = vendor.Trim();
+            query = query.Where(s =>
+                s.Device.VendorProfile.Contains(vendorFilter, StringComparison.OrdinalIgnoreCase) ||
+                (s.Model?.Contains(vendorFilter, StringComparison.OrdinalIgnoreCase) ?? false));
+        }
+
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var term = q.Trim();
+            query = query.Where(s =>
+                s.Device.Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                s.Device.Host.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                s.Device.Site.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                s.Device.VendorProfile.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                s.Device.DriverType.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                (s.Model?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (s.Device.Notes?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                s.Device.Tags.Any(t => t.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
+                s.IpAddresses.Any(ip => ip.IpAddress.Contains(term, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        return query.Select(ToDeviceSummary).ToList();
+    }
+
+    public PagedResultDto<DeviceSummaryDto> GetDeviceSummariesPaged(
+        string? site = null,
+        string? status = null,
+        string? vendor = null,
+        string? q = null,
+        int page = 1,
+        int pageSize = 50)
+    {
+        var all = GetDeviceSummaries(site, status, vendor, q);
+        var safePageSize = Math.Clamp(pageSize, 1, 500);
+        var safePage = Math.Max(1, page);
+        var items = all.Skip((safePage - 1) * safePageSize).Take(safePageSize).ToList();
+        return new PagedResultDto<DeviceSummaryDto>
+        {
+            Items = items,
+            TotalCount = all.Count,
+            Page = safePage,
+            PageSize = safePageSize
+        };
+    }
+
+    public GlobalSearchResultDto SearchFleet(string q, int limit = 25)
+    {
+        var term = (q ?? string.Empty).Trim();
+        var maxItems = Math.Clamp(limit, 1, 100);
+        var result = new GlobalSearchResultDto { Query = term };
+        if (string.IsNullOrEmpty(term))
+        {
+            return result;
+        }
+
+        var states = GetDeviceStates();
+        var items = new List<GlobalSearchItemDto>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddItem(GlobalSearchItemDto item)
+        {
+            if (items.Count >= maxItems)
+            {
+                return;
+            }
+
+            var dedupeKey = $"{item.Kind}:{item.Id}:{item.DeviceId}";
+            if (seen.Add(dedupeKey))
+            {
+                items.Add(item);
+            }
+        }
+
+        // 1. Devices
+        var deviceHits = 0;
+        foreach (var st in states)
+        {
+            if (deviceHits >= 8 || items.Count >= maxItems) break;
+            if (st.Device.Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                st.Device.Host.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                st.Device.Site.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                (st.Model?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                st.Device.Tags.Any(t => t.Contains(term, StringComparison.OrdinalIgnoreCase)))
+            {
+                AddItem(new GlobalSearchItemDto
+                {
+                    Kind = "device",
+                    Id = st.Device.Id,
+                    Title = st.Device.Name,
+                    Subtitle = $"{st.Device.Host} · {st.Device.Site}" + (string.IsNullOrWhiteSpace(st.Model) ? "" : $" · {st.Model}"),
+                    Href = $"/ntwk/devices/{Uri.EscapeDataString(st.Device.Id)}",
+                    DeviceId = st.Device.Id,
+                    Site = st.Device.Site,
+                    IsOnline = st.IsOnline
+                });
+                deviceHits++;
+            }
+        }
+
+        // 2. Locations
+        var locationHits = 0;
+        var knownSites = _inventory.GetLocations()
+            .Select(l => (Name: l.Name, LocationType: l.LocationType, Description: l.Description))
+            .Concat(states.Select(s => (Name: s.Device.Site, LocationType: "site", Description: (string?)null)))
+            .GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First());
+        foreach (var loc in knownSites)
+        {
+            if (locationHits >= 4 || items.Count >= maxItems) break;
+            if (string.IsNullOrWhiteSpace(loc.Name)) continue;
+            if (loc.Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                loc.LocationType.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                (loc.Description?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                AddItem(new GlobalSearchItemDto
+                {
+                    Kind = "location",
+                    Id = loc.Name,
+                    Title = loc.Name,
+                    Subtitle = string.IsNullOrWhiteSpace(loc.Description) ? loc.LocationType : $"{loc.LocationType} · {loc.Description}",
+                    Href = $"/ntwk/devices?site={Uri.EscapeDataString(loc.Name)}",
+                    Site = loc.Name
+                });
+                locationHits++;
+            }
+        }
+
+        // 3. VLANs
+        var vlanHits = 0;
+        foreach (var v in GetVlanMatrix())
+        {
+            if (vlanHits >= 5 || items.Count >= maxItems) break;
+            var vlanLabel = $"VLAN {v.VlanId}";
+            if (v.VlanId.ToString().Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                vlanLabel.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                v.VlanName.Contains(term, StringComparison.OrdinalIgnoreCase))
+            {
+                AddItem(new GlobalSearchItemDto
+                {
+                    Kind = "vlan",
+                    Id = v.VlanId.ToString(),
+                    Title = $"VLAN {v.VlanId} — {v.VlanName}",
+                    Subtitle = $"{v.DeviceCount} device(s) · {v.PortCount} port(s)",
+                    Href = $"/ntwk/vlans/{v.VlanId}"
+                });
+                vlanHits++;
+            }
+        }
+
+        // 4. Networks / Subnets
+        var netHits = 0;
+        foreach (var net in GetNetworksOverview().Networks)
+        {
+            if (netHits >= 5 || items.Count >= maxItems) break;
+            if (net.Cidr.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                net.Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                net.Gateways.Any(g => g.Contains(term, StringComparison.OrdinalIgnoreCase)))
+            {
+                AddItem(new GlobalSearchItemDto
+                {
+                    Kind = "network",
+                    Id = net.Cidr,
+                    Title = net.Cidr,
+                    Subtitle = $"{net.Name}" + (net.VlanId.HasValue ? $" · VLAN {net.VlanId}" : "") + $" · {net.ActiveHostCount} host(s)",
+                    Href = "/ntwk/networks"
+                });
+                netHits++;
+            }
+        }
+
+        // 5. IPs (interface IPs + ARP table)
+        var ipHits = 0;
+        foreach (var st in states)
+        {
+            if (ipHits >= 6 || items.Count >= maxItems) break;
+            foreach (var ip in st.IpAddresses)
+            {
+                if (ipHits >= 6 || items.Count >= maxItems) break;
+                if (ip.IpAddress.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    ip.NetworkCidr.Contains(term, StringComparison.OrdinalIgnoreCase))
+                {
+                    AddItem(new GlobalSearchItemDto
+                    {
+                        Kind = "ip",
+                        Id = ip.IpAddress,
+                        Title = $"{ip.IpAddress}/{ip.PrefixLength}",
+                        Subtitle = $"{st.Device.Name} · {ip.InterfaceName}" + (ip.VlanId.HasValue ? $" · VLAN {ip.VlanId}" : ""),
+                        Href = $"/ntwk/devices/{Uri.EscapeDataString(st.Device.Id)}",
+                        DeviceId = st.Device.Id,
+                        Site = st.Device.Site,
+                        IsOnline = st.IsOnline
+                    });
+                    ipHits++;
+                }
+            }
+
+            foreach (var arp in st.ArpTable)
+            {
+                if (ipHits >= 6 || items.Count >= maxItems) break;
+                if (arp.IpAddress.Contains(term, StringComparison.OrdinalIgnoreCase))
+                {
+                    AddItem(new GlobalSearchItemDto
+                    {
+                        Kind = "ip",
+                        Id = arp.IpAddress,
+                        Title = arp.IpAddress,
+                        Subtitle = $"ARP on {st.Device.Name}" + (string.IsNullOrWhiteSpace(arp.MacAddress) ? "" : $" · {arp.MacAddress}"),
+                        Href = $"/ntwk/ips",
+                        DeviceId = st.Device.Id,
+                        Site = st.Device.Site
+                    });
+                    ipHits++;
+                }
+            }
+        }
+
+        // 6. MACs (interface MACs, FDB MAC table, ARP MACs)
+        var macHits = 0;
+        foreach (var st in states)
+        {
+            if (macHits >= 5 || items.Count >= maxItems) break;
+            foreach (var iface in st.Interfaces)
+            {
+                if (macHits >= 5 || items.Count >= maxItems) break;
+                if (!string.IsNullOrWhiteSpace(iface.MacAddress) &&
+                    iface.MacAddress.Contains(term, StringComparison.OrdinalIgnoreCase))
+                {
+                    AddItem(new GlobalSearchItemDto
+                    {
+                        Kind = "mac",
+                        Id = iface.MacAddress,
+                        Title = iface.MacAddress,
+                        Subtitle = $"{st.Device.Name} · {iface.Name}",
+                        Href = $"/ntwk/interfaces/{Uri.EscapeDataString(st.Device.Id)}/{Uri.EscapeDataString(iface.Name)}",
+                        DeviceId = st.Device.Id,
+                        Site = st.Device.Site,
+                        IsOnline = st.IsOnline
+                    });
+                    macHits++;
+                }
+            }
+
+            foreach (var mac in st.MacTable)
+            {
+                if (macHits >= 5 || items.Count >= maxItems) break;
+                if (mac.MacAddress.Contains(term, StringComparison.OrdinalIgnoreCase))
+                {
+                    AddItem(new GlobalSearchItemDto
+                    {
+                        Kind = "mac",
+                        Id = mac.MacAddress,
+                        Title = mac.MacAddress,
+                        Subtitle = $"FDB on {st.Device.Name}:{mac.InterfaceName}" + (mac.VlanId.HasValue ? $" · VLAN {mac.VlanId}" : ""),
+                        Href = $"/ntwk/interfaces/{Uri.EscapeDataString(st.Device.Id)}/{Uri.EscapeDataString(mac.InterfaceName)}",
+                        DeviceId = st.Device.Id,
+                        Site = st.Device.Site
+                    });
+                    macHits++;
+                }
+            }
+        }
+
+        // 7. Interfaces
+        var ifaceHits = 0;
+        foreach (var st in states)
+        {
+            if (ifaceHits >= 6 || items.Count >= maxItems) break;
+            foreach (var iface in st.Interfaces)
+            {
+                if (ifaceHits >= 6 || items.Count >= maxItems) break;
+                if (iface.Name.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    (iface.Description?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                    (iface.BridgeName?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false))
+                {
+                    AddItem(new GlobalSearchItemDto
+                    {
+                        Kind = "interface",
+                        Id = $"{st.Device.Id}:{iface.Name}",
+                        Title = $"{st.Device.Name} — {iface.Name}",
+                        Subtitle = $"{iface.OperStatus}" + (iface.SpeedMbps > 0 ? $" · {iface.SpeedMbps} Mbps" : "") + (string.IsNullOrWhiteSpace(iface.Description) ? "" : $" · {iface.Description}"),
+                        Href = $"/ntwk/interfaces/{Uri.EscapeDataString(st.Device.Id)}/{Uri.EscapeDataString(iface.Name)}",
+                        DeviceId = st.Device.Id,
+                        Site = st.Device.Site,
+                        IsOnline = iface.OperStatus.Equals("up", StringComparison.OrdinalIgnoreCase)
+                    });
+                    ifaceHits++;
+                }
+            }
+        }
+
+        // 8. Active Alarms
+        var alarmHits = 0;
+        foreach (var alarm in _alarms.GetAlarms(includeCleared: false, limit: 200))
+        {
+            if (alarmHits >= 5 || items.Count >= maxItems) break;
+            if (alarm.Originator.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                alarm.Type.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                alarm.Message.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                alarm.Severity.Contains(term, StringComparison.OrdinalIgnoreCase))
+            {
+                AddItem(new GlobalSearchItemDto
+                {
+                    Kind = "alarm",
+                    Id = alarm.Id.ToString(),
+                    Title = $"{alarm.Severity.ToUpperInvariant()}: {alarm.Type}",
+                    Subtitle = $"{alarm.Originator} — {alarm.Message}",
+                    Href = "/ntwk/alarms"
+                });
+                alarmHits++;
+            }
+        }
+
+        result.Items = items;
+        return result;
+    }
+
+    public void PostProcessPollCycle()
+    {
+        EnrichInventoryFromDhcpHosts();
+        CorrelateProxmoxVms();
+        DeduplicateSecondaryIpDevices();
+    }
+
+    public async Task<DeviceRuntimeState?> PollDeviceAsync(string deviceId, CancellationToken ct, bool runPostProcess = true)
     {
         var device = _inventory.GetDevice(deviceId);
         if (device is null)
@@ -195,10 +606,16 @@ public sealed partial class DashboardDataService
             IpAddresses = poll.IpAddresses.Count > 0 ? poll.IpAddresses : (prev?.IpAddresses ?? []),
             ProxmoxGuests = poll.ProxmoxGuests.Count > 0 ? poll.ProxmoxGuests : (prev?.ProxmoxGuests ?? []),
             DhcpHosts = poll.DhcpHosts.Count > 0 ? poll.DhcpHosts : (prev?.DhcpHosts ?? []),
+            Routes = poll.Routes.Count > 0 ? poll.Routes : (prev?.Routes ?? []),
             ExtendedProperties = poll.ExtendedProperties.Count > 0 ? poll.ExtendedProperties : (prev?.ExtendedProperties ?? []),
             LastPolledAt = poll.PolledAt,
             LastError = poll.Error
         };
+
+        if (poll.IsOnline && state.Interfaces.Count > 0)
+        {
+            _telemetry.ComputeInterfaceRates(device.Id, state.Interfaces, poll.PolledAt);
+        }
 
         state.InterfaceCount = state.Interfaces.Count;
         state.InterfacesUp = state.Interfaces.Count(i => i.OperStatus.Equals("up", StringComparison.OrdinalIgnoreCase));
@@ -206,17 +623,30 @@ public sealed partial class DashboardDataService
 
         _states[device.Id] = state;
 
-        if (poll.IsOnline && (caps.SupportsInterfaces || poll.Interfaces.Count > 0 || poll.Vlans.Count > 0 || poll.Neighbors.Count > 0))
+        if (poll.IsOnline && (caps.SupportsInterfaces || poll.Interfaces.Count > 0 || poll.Vlans.Count > 0 || poll.Neighbors.Count > 0 || poll.IpAddresses.Count > 0 || poll.MacTable.Count > 0 || poll.ArpTable.Count > 0 || poll.ProxmoxGuests.Count > 0 || poll.DhcpHosts.Count > 0 || poll.Routes.Count > 0))
         {
-            _inventory.SaveDeviceSnapshot(device.Id, state.Interfaces, state.Vlans, state.Neighbors);
+            _inventory.SaveDeviceSnapshot(
+                device.Id,
+                state.Interfaces,
+                state.Vlans,
+                state.Neighbors,
+                state.IpAddresses,
+                state.MacTable,
+                state.ArpTable,
+                state.ProxmoxGuests,
+                state.DhcpHosts,
+                state.Routes);
         }
 
-        EnrichInventoryFromDhcpHosts();
-        CorrelateProxmoxVms();
-        DeduplicateSecondaryIpDevices();
+        if (runPostProcess)
+        {
+            PostProcessPollCycle();
+            InvalidateComputedCaches();
+        }
+
         EvaluateAlarms(device, state, prev);
         await _telemetry.WriteDeviceMetricsAsync(poll, ct);
-        _sse.Broadcast("device", state);
+        _sse.Broadcast("device_summary", ToDeviceSummary(state));
 
         return state;
     }
@@ -547,7 +977,17 @@ public sealed partial class DashboardDataService
                         matched.InterfaceCount = matched.Interfaces.Count;
                         matched.InterfacesUp = matched.Interfaces.Count(i => i.OperStatus.Equals("up", StringComparison.OrdinalIgnoreCase));
                         matched.VlanCount = matched.Vlans.Select(v => v.VlanId).Distinct().Count();
-                        _inventory.SaveDeviceSnapshot(matched.Device.Id, matched.Interfaces, matched.Vlans, matched.Neighbors);
+                        _inventory.SaveDeviceSnapshot(
+                            matched.Device.Id,
+                            matched.Interfaces,
+                            matched.Vlans,
+                            matched.Neighbors,
+                            matched.IpAddresses,
+                            matched.MacTable,
+                            matched.ArpTable,
+                            matched.ProxmoxGuests,
+                            matched.DhcpHosts,
+                            matched.Routes);
                     }
                 }
             }
@@ -845,16 +1285,25 @@ public sealed partial class DashboardDataService
             return;
         }
 
-        using var sem = new SemaphoreSlim(8);
+        var sw = Stopwatch.StartNew();
+        var concurrency = Math.Clamp(_config.Polling.MaxConcurrency, 4, 128);
+        var errorCount = 0;
+
+        using var sem = new SemaphoreSlim(concurrency);
         var tasks = devices.Select(async d =>
         {
             await sem.WaitAsync(ct);
             try
             {
-                await PollDeviceAsync(d.Id, ct);
+                var st = await PollDeviceAsync(d.Id, ct, runPostProcess: false);
+                if (st is not null && (!st.IsOnline || !string.IsNullOrWhiteSpace(st.LastError)))
+                {
+                    Interlocked.Increment(ref errorCount);
+                }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                Interlocked.Increment(ref errorCount);
                 Log.Warning("Poller", $"Poll error for {d.Name} ({d.Host}): {ex.Message}");
             }
             finally
@@ -864,9 +1313,25 @@ public sealed partial class DashboardDataService
         });
 
         await Task.WhenAll(tasks);
+
+        PostProcessPollCycle();
+        InvalidateComputedCaches();
+
+        sw.Stop();
+        Interlocked.Exchange(ref _lastPollDurationMs, sw.ElapsedMilliseconds);
+        Volatile.Write(ref _lastPollErrorCount, errorCount);
         _lastPollCycleAt = DateTimeOffset.UtcNow;
+
         await _telemetry.CheckHealthAsync(ct);
-        _sse.Broadcast("heartbeat", GetHeartbeat());
+        var hb = GetHeartbeat();
+        _sse.Broadcast("poll_cycle_complete", new
+        {
+            totalDevices = hb.ManagedDevices,
+            onlineDevices = hb.OnlineDevices,
+            durationMs = hb.LastPollDurationMs,
+            completedAt = _lastPollCycleAt
+        });
+        _sse.Broadcast("heartbeat", hb);
     }
 
     private static readonly HashSet<string> InfrastructureTags = new(StringComparer.OrdinalIgnoreCase)

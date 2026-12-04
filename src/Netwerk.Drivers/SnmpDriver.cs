@@ -14,7 +14,10 @@ public sealed class SnmpDriver : INetworkDeviceDriver
     private static readonly ObjectIdentifier OidSysUpTime = new("1.3.6.1.2.1.1.3.0");
     private static readonly ObjectIdentifier OidSysName = new("1.3.6.1.2.1.1.5.0");
     private static readonly ObjectIdentifier OidIfDescr = new("1.3.6.1.2.1.2.2.1.2");
+    private static readonly ObjectIdentifier OidIfType = new("1.3.6.1.2.1.2.2.1.3");
     private static readonly ObjectIdentifier OidIfName = new("1.3.6.1.2.1.31.1.1.1.1");
+    private static readonly ObjectIdentifier OidIfHCInOctets = new("1.3.6.1.2.1.31.1.1.1.6");
+    private static readonly ObjectIdentifier OidIfHCOutOctets = new("1.3.6.1.2.1.31.1.1.1.10");
     private static readonly ObjectIdentifier OidIfHighSpeed = new("1.3.6.1.2.1.31.1.1.1.15");
     private static readonly ObjectIdentifier OidIfSpeed = new("1.3.6.1.2.1.2.2.1.5");
     private static readonly ObjectIdentifier OidIfPhysAddr = new("1.3.6.1.2.1.2.2.1.6");
@@ -22,6 +25,8 @@ public sealed class SnmpDriver : INetworkDeviceDriver
     private static readonly ObjectIdentifier OidIfOperStatus = new("1.3.6.1.2.1.2.2.1.8");
     private static readonly ObjectIdentifier OidIfInOctets = new("1.3.6.1.2.1.2.2.1.10");
     private static readonly ObjectIdentifier OidIfOutOctets = new("1.3.6.1.2.1.2.2.1.16");
+    private static readonly ObjectIdentifier OidIfInDiscards = new("1.3.6.1.2.1.2.2.1.13");
+    private static readonly ObjectIdentifier OidIfOutDiscards = new("1.3.6.1.2.1.2.2.1.19");
     private static readonly ObjectIdentifier OidIfInErrors = new("1.3.6.1.2.1.2.2.1.14");
     private static readonly ObjectIdentifier OidIfOutErrors = new("1.3.6.1.2.1.2.2.1.20");
 
@@ -33,6 +38,8 @@ public sealed class SnmpDriver : INetworkDeviceDriver
     private static readonly ObjectIdentifier OidDot1qVlanStaticEgressPorts = new("1.3.6.1.2.1.17.7.1.4.3.1.2");
     private static readonly ObjectIdentifier OidDot1qVlanStaticUntaggedPorts = new("1.3.6.1.2.1.17.7.1.4.3.1.4");
     private static readonly ObjectIdentifier OidDot1qPvid = new("1.3.6.1.2.1.17.7.1.4.5.1.1");
+    private static readonly ObjectIdentifier OidDot1qPortAcceptableFrameTypes = new("1.3.6.1.2.1.17.7.1.4.5.1.2");
+    private static readonly ObjectIdentifier OidDot1qPortIngressFiltering = new("1.3.6.1.2.1.17.7.1.4.5.1.3");
 
     // LLDP-MIB
     private static readonly ObjectIdentifier OidLldpLocPortId = new("1.0.8802.1.1.2.1.3.7.1.3");
@@ -42,9 +49,15 @@ public sealed class SnmpDriver : INetworkDeviceDriver
     private static readonly ObjectIdentifier OidLldpRemSysName = new("1.0.8802.1.1.2.1.4.1.1.9");
     private static readonly ObjectIdentifier OidLldpRemManAddrIfSubtype = new("1.0.8802.1.1.2.1.4.2.1.3");
 
-    // IP-MIB (ARP & Interface IP Subnets)
+    // IP-MIB (ARP, Interface IP Subnets & Routing Table)
     private static readonly ObjectIdentifier OidIpAdEntIfIndex = new("1.3.6.1.2.1.4.20.1.2");
     private static readonly ObjectIdentifier OidIpAdEntNetMask = new("1.3.6.1.2.1.4.20.1.3");
+    private static readonly ObjectIdentifier OidIpRouteDest = new("1.3.6.1.2.1.4.21.1.1");
+    private static readonly ObjectIdentifier OidIpRouteIfIndex = new("1.3.6.1.2.1.4.21.1.2");
+    private static readonly ObjectIdentifier OidIpRouteMetric1 = new("1.3.6.1.2.1.4.21.1.3");
+    private static readonly ObjectIdentifier OidIpRouteNextHop = new("1.3.6.1.2.1.4.21.1.7");
+    private static readonly ObjectIdentifier OidIpRouteProto = new("1.3.6.1.2.1.4.21.1.9");
+    private static readonly ObjectIdentifier OidIpRouteMask = new("1.3.6.1.2.1.4.21.1.11");
     private static readonly ObjectIdentifier OidIpNetToMediaPhysAddress = new("1.3.6.1.2.1.4.22.1.2");
 
     // POWER-ETHERNET-MIB (PoE consumption in Watts across Netgear/Cisco/Aruba switches)
@@ -182,6 +195,7 @@ public sealed class SnmpDriver : INetworkDeviceDriver
             result.MacTable = await WalkMacTableAsync(session, result.Interfaces, bridgePortToIfIndex, cancellationToken);
             result.ArpTable = await WalkArpTableAsync(session, result.Interfaces, cancellationToken);
             result.IpAddresses = await WalkIpAddressesAsync(session, result.Interfaces, cancellationToken);
+            result.Routes = await WalkRoutesAsync(session, result.Interfaces, cancellationToken);
             await EnrichSwitchInsightsAsync(session, result, cancellationToken);
 
             return result;
@@ -379,6 +393,10 @@ public sealed class SnmpDriver : INetworkDeviceDriver
             }
         }
 
+        var ifTypes = new Dictionary<int, int>();
+        var hasHcIn = new HashSet<int>();
+        var hasHcOut = new HashSet<int>();
+
         await WalkCol(OidIfDescr, (i, d) =>
         {
             var descr = d.ToString();
@@ -388,6 +406,7 @@ public sealed class SnmpDriver : INetworkDeviceDriver
                 i.Name = descr;
             }
         });
+        await WalkCol(OidIfType, (i, d) => { if (int.TryParse(d.ToString(), out var t)) ifTypes[i.IfIndex] = t; });
         await WalkCol(OidIfName, (i, d) =>
         {
             var name = d.ToString().Trim();
@@ -401,12 +420,103 @@ public sealed class SnmpDriver : INetworkDeviceDriver
         await WalkCol(OidIfPhysAddr, (i, d) => { if (d is OctetString os && os.GetRaw().Length == 6) i.MacAddress = FormatMac(os.GetRaw()); });
         await WalkCol(OidIfAdminStatus, (i, d) => i.AdminStatus = MapIfStatus(d.ToString()));
         await WalkCol(OidIfOperStatus, (i, d) => i.OperStatus = MapIfStatus(d.ToString()));
-        await WalkCol(OidIfInOctets, (i, d) => { if (long.TryParse(d.ToString(), out var v)) i.InOctets = v; });
-        await WalkCol(OidIfOutOctets, (i, d) => { if (long.TryParse(d.ToString(), out var v)) i.OutOctets = v; });
+
+        // Prefer 64-bit IF-MIB HC counters, falling back to 32-bit counters when absent
+        await WalkCol(OidIfHCInOctets, (i, d) =>
+        {
+            if (ulong.TryParse(d.ToString(), out var v))
+            {
+                i.InOctets = (long)Math.Min(v, (ulong)long.MaxValue);
+                hasHcIn.Add(i.IfIndex);
+            }
+        });
+        await WalkCol(OidIfHCOutOctets, (i, d) =>
+        {
+            if (ulong.TryParse(d.ToString(), out var v))
+            {
+                i.OutOctets = (long)Math.Min(v, (ulong)long.MaxValue);
+                hasHcOut.Add(i.IfIndex);
+            }
+        });
+
+        if (hasHcIn.Count < map.Count)
+        {
+            await WalkCol(OidIfInOctets, (i, d) =>
+            {
+                if (!hasHcIn.Contains(i.IfIndex) && long.TryParse(d.ToString(), out var v))
+                {
+                    i.InOctets = v;
+                }
+            });
+        }
+
+        if (hasHcOut.Count < map.Count)
+        {
+            await WalkCol(OidIfOutOctets, (i, d) =>
+            {
+                if (!hasHcOut.Contains(i.IfIndex) && long.TryParse(d.ToString(), out var v))
+                {
+                    i.OutOctets = v;
+                }
+            });
+        }
+
         await WalkCol(OidIfInErrors, (i, d) => { if (long.TryParse(d.ToString(), out var v)) i.InErrors = v; });
         await WalkCol(OidIfOutErrors, (i, d) => { if (long.TryParse(d.ToString(), out var v)) i.OutErrors = v; });
+        await WalkCol(OidIfInDiscards, (i, d) => { if (long.TryParse(d.ToString(), out var v)) i.InDiscards = v; });
+        await WalkCol(OidIfOutDiscards, (i, d) => { if (long.TryParse(d.ToString(), out var v)) i.OutDiscards = v; });
+
+        foreach (var iface in map.Values)
+        {
+            iface.MediaType = InferMediaType(iface.Name, iface.Description, ifTypes.GetValueOrDefault(iface.IfIndex));
+        }
 
         return map.Values.OrderBy(i => i.IfIndex).ToList();
+    }
+
+    private static string InferMediaType(string name, string? description, int ifType)
+    {
+        var n = (name ?? string.Empty).Trim().ToLowerInvariant();
+        var d = (description ?? string.Empty).Trim().ToLowerInvariant();
+        var combined = $"{n} {d}";
+
+        if (combined.Contains("sfp", StringComparison.Ordinal) ||
+            combined.Contains("qsfp", StringComparison.Ordinal) ||
+            combined.Contains("fiber", StringComparison.Ordinal) ||
+            combined.Contains("optical", StringComparison.Ordinal))
+        {
+            return "fiber";
+        }
+
+        if (ifType == 71 ||
+            combined.Contains("wlan", StringComparison.Ordinal) ||
+            combined.Contains("wifi", StringComparison.Ordinal))
+        {
+            return "wireless";
+        }
+
+        if (ifType == 161 ||
+            n.StartsWith("bond", StringComparison.Ordinal) ||
+            n.StartsWith("lag", StringComparison.Ordinal) ||
+            n.StartsWith("ae", StringComparison.Ordinal) ||
+            (n.StartsWith("po", StringComparison.Ordinal) && !n.StartsWith("port", StringComparison.Ordinal)) ||
+            combined.Contains("port-channel", StringComparison.Ordinal))
+        {
+            return "lag";
+        }
+
+        if (ifType is 24 or 53 or 135 or 136 or 209 ||
+            n.StartsWith("vlan", StringComparison.Ordinal) ||
+            n.StartsWith("lo", StringComparison.Ordinal) ||
+            n.StartsWith("br", StringComparison.Ordinal) ||
+            n.StartsWith("vmbr", StringComparison.Ordinal) ||
+            n.StartsWith("veth", StringComparison.Ordinal) ||
+            n.StartsWith("tap", StringComparison.Ordinal))
+        {
+            return "virtual";
+        }
+
+        return "copper";
     }
 
     private static async Task<Dictionary<int, int>> WalkBridgePortMapAsync(SnmpSession session, CancellationToken ct)
@@ -434,6 +544,8 @@ public sealed class SnmpDriver : INetworkDeviceDriver
     {
         var vlanNames = new Dictionary<int, string>();
         var pvidByPort = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var frameTypesByPort = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var ingressFilteringByPort = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         var memberships = new List<PortVlanMembership>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -468,6 +580,40 @@ public sealed class SnmpDriver : INetworkDeviceDriver
                     {
                         iface.UntaggedVlans.Add(vid);
                     }
+                }
+            }
+        }
+
+        var acceptableFrameVars = await SafeWalkAsync(session, OidDot1qPortAcceptableFrameTypes, ct);
+        foreach (var v in acceptableFrameVars)
+        {
+            if (int.TryParse(v.Id.ToString().Split('.').LastOrDefault(), out var portIdx))
+            {
+                var mapped = v.Data.ToString() switch
+                {
+                    "1" => "admit-all",
+                    "2" => "admit-only-vlan-tagged",
+                    "3" => "admit-only-untagged-and-priority-tagged",
+                    _ => null
+                };
+                if (mapped is not null)
+                {
+                    var ifaceName = ResolvePort(portIdx)?.Name ?? $"port{portIdx}";
+                    frameTypesByPort[ifaceName] = mapped;
+                }
+            }
+        }
+
+        var ingressFilterVars = await SafeWalkAsync(session, OidDot1qPortIngressFiltering, ct);
+        foreach (var v in ingressFilterVars)
+        {
+            if (int.TryParse(v.Id.ToString().Split('.').LastOrDefault(), out var portIdx))
+            {
+                var raw = v.Data.ToString();
+                if (raw is "1" or "2")
+                {
+                    var ifaceName = ResolvePort(portIdx)?.Name ?? $"port{portIdx}";
+                    ingressFilteringByPort[ifaceName] = raw == "1";
                 }
             }
         }
@@ -526,6 +672,8 @@ public sealed class SnmpDriver : INetworkDeviceDriver
                         InterfaceName = ifaceName,
                         IsTagged = isTagged,
                         IsPvid = pvidByPort.TryGetValue(ifaceName, out var p) && p == vid,
+                        FrameTypes = frameTypesByPort.GetValueOrDefault(ifaceName),
+                        IngressFiltering = ingressFilteringByPort.TryGetValue(ifaceName, out var ing) ? ing : null,
                         Mode = isTagged ? "trunk" : "access"
                     });
                 }
@@ -547,7 +695,9 @@ public sealed class SnmpDriver : INetworkDeviceDriver
                     InterfaceName = ifaceName,
                     Mode = "access",
                     IsTagged = false,
-                    IsPvid = true
+                    IsPvid = true,
+                    FrameTypes = frameTypesByPort.GetValueOrDefault(ifaceName),
+                    IngressFiltering = ingressFilteringByPort.TryGetValue(ifaceName, out var ing) ? ing : null
                 });
             }
         }
@@ -818,6 +968,128 @@ public sealed class SnmpDriver : INetworkDeviceDriver
         return list;
     }
 
+    private static async Task<List<RouteEntry>> WalkRoutesAsync(
+        SnmpSession session,
+        List<DeviceInterface> interfaces,
+        CancellationToken ct)
+    {
+        var routes = new List<RouteEntry>();
+        try
+        {
+            var destVars = await SafeWalkAsync(session, OidIpRouteDest, ct);
+            if (destVars.Count == 0)
+            {
+                return routes;
+            }
+
+            var nextHopVars = await SafeWalkAsync(session, OidIpRouteNextHop, ct);
+            var maskVars = await SafeWalkAsync(session, OidIpRouteMask, ct);
+            var ifIdxVars = await SafeWalkAsync(session, OidIpRouteIfIndex, ct);
+            var metricVars = await SafeWalkAsync(session, OidIpRouteMetric1, ct);
+            var protoVars = await SafeWalkAsync(session, OidIpRouteProto, ct);
+
+            var nextHopByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in nextHopVars)
+            {
+                var key = SuffixKey(v.Id.ToString(), 4);
+                var gw = v.Data.ToString().Trim();
+                if (IPAddress.TryParse(gw, out var gwIp) && gwIp.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    nextHopByKey[key] = gwIp.ToString();
+                }
+            }
+
+            var maskByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in maskVars)
+            {
+                var key = SuffixKey(v.Id.ToString(), 4);
+                if (IPAddress.TryParse(v.Data.ToString().Trim(), out var maskIp) && maskIp.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    maskByKey[key] = CountMaskBits(maskIp.GetAddressBytes());
+                }
+            }
+
+            var ifIdxByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in ifIdxVars)
+            {
+                if (int.TryParse(v.Data.ToString(), out var idx))
+                {
+                    ifIdxByKey[SuffixKey(v.Id.ToString(), 4)] = idx;
+                }
+            }
+
+            var metricByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in metricVars)
+            {
+                if (int.TryParse(v.Data.ToString(), out var m) && m >= 0)
+                {
+                    metricByKey[SuffixKey(v.Id.ToString(), 4)] = m;
+                }
+            }
+
+            var protoByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in protoVars)
+            {
+                protoByKey[SuffixKey(v.Id.ToString(), 4)] = v.Data.ToString() switch
+                {
+                    "2" => "connected",
+                    "3" => "static",
+                    "13" => "ospf",
+                    "14" => "bgp",
+                    _ => "unknown"
+                };
+            }
+
+            foreach (var v in destVars)
+            {
+                if (routes.Count >= 256)
+                {
+                    break;
+                }
+
+                var destStr = v.Data.ToString().Trim();
+                if (!IPAddress.TryParse(destStr, out var destIp) || destIp.AddressFamily != AddressFamily.InterNetwork)
+                {
+                    continue;
+                }
+
+                if (destIp.GetAddressBytes()[0] == 127)
+                {
+                    continue;
+                }
+
+                var key = SuffixKey(v.Id.ToString(), 4);
+                var prefix = maskByKey.TryGetValue(key, out var p) ? p : (destStr == "0.0.0.0" ? 0 : 32);
+                var isDefault = destStr == "0.0.0.0" && prefix == 0;
+                var gw = nextHopByKey.GetValueOrDefault(key);
+                if (gw == "0.0.0.0")
+                {
+                    gw = null;
+                }
+
+                var ifaceName = ifIdxByKey.TryGetValue(key, out var ifIdx)
+                    ? interfaces.FirstOrDefault(i => i.IfIndex == ifIdx)?.Name
+                    : null;
+
+                routes.Add(new RouteEntry
+                {
+                    DestinationCidr = $"{destIp}/{prefix}",
+                    Gateway = gw,
+                    InterfaceName = ifaceName,
+                    Metric = metricByKey.TryGetValue(key, out var metric) ? metric : null,
+                    Protocol = protoByKey.GetValueOrDefault(key, isDefault ? "static" : "unknown"),
+                    IsDefault = isDefault
+                });
+            }
+        }
+        catch
+        {
+            // Optional IP-MIB ipRouteTable
+        }
+
+        return routes;
+    }
+
     private static int CountMaskBits(byte[] maskBytes)
     {
         var bits = 0;
@@ -845,6 +1117,7 @@ public sealed class SnmpDriver : INetworkDeviceDriver
 
         if (poeVars.Count > 0)
         {
+            result.ExtendedProperties["poeTotalWatts"] = $"{totalWatts} W";
             result.ExtendedProperties["poeWatts"] = $"{totalWatts} W";
         }
 

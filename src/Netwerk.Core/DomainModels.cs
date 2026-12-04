@@ -17,6 +17,7 @@ public sealed class ProxmoxGuestNic
     public string? MacAddress { get; set; }
     public string? Bridge { get; set; }
     public int? VlanId { get; set; }
+    public List<int> TrunkVlans { get; set; } = [];
     public string? IpAddress { get; set; }
 }
 
@@ -96,6 +97,14 @@ public sealed class DeviceInterface
     public long OutOctets { get; set; }
     public long InErrors { get; set; }
     public long OutErrors { get; set; }
+    public long InDiscards { get; set; }
+    public long OutDiscards { get; set; }
+    public double? RxBps { get; set; }
+    public double? TxBps { get; set; }
+    public double? UtilizationPercent { get; set; }
+    public string? Duplex { get; set; } // full | half | unknown
+    public string? MediaType { get; set; } // copper | fiber | virtual | wireless | lag | unknown
+    public string? LagGroup { get; set; }
     public string? BridgeName { get; set; }
     public int? Pvid { get; set; }
     public List<int> TaggedVlans { get; set; } = [];
@@ -162,6 +171,28 @@ public sealed class ManualTopologyLink
     public string TargetDeviceId { get; set; } = string.Empty;
     public string TargetInterface { get; set; } = string.Empty;
     public string? Label { get; set; }
+    public string? CableType { get; set; } // copper | fiber | virtual | wireless | manual
+    public string? CableColor { get; set; }
+}
+
+public sealed class TopologyNodePosition
+{
+    public string NodeId { get; set; } = string.Empty;
+    public string ViewKey { get; set; } = "default";
+    public double X { get; set; }
+    public double Y { get; set; }
+    public bool Pinned { get; set; } = true;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class RouteEntry
+{
+    public string DestinationCidr { get; set; } = string.Empty;
+    public string? Gateway { get; set; }
+    public string? InterfaceName { get; set; }
+    public int? Metric { get; set; }
+    public string Protocol { get; set; } = "static"; // static | connected | bgp | ospf | dhcp | unknown
+    public bool IsDefault { get; set; }
 }
 
 public sealed class NetworkTestDefinition

@@ -1,6 +1,7 @@
 import { useState } from 'preact/hooks';
 import { api } from '../api';
 import type { CredentialProfileSummary, DiscoveredHost } from '../types';
+import { Badge, Button, Input, NoticeBanner, Select } from './ui';
 
 interface SubnetScannerPanelProps {
   creds: CredentialProfileSummary[];
@@ -65,10 +66,10 @@ export function SubnetScannerPanel({ creds, onOnboarded, onNotice, onClose }: Su
           (h.proxmoxDetected
             ? `proxmox-${h.ipAddress}`
             : h.opnsenseDetected
-            ? `opnsense-${h.ipAddress}`
-            : h.winBoxOpen
-            ? `mikrotik-${h.ipAddress}`
-            : `host-${h.ipAddress}`);
+              ? `opnsense-${h.ipAddress}`
+              : h.winBoxOpen
+                ? `mikrotik-${h.ipAddress}`
+                : `host-${h.ipAddress}`);
         const tags = ['discovered'];
         if (h.suggestedVendor === 'mikrotik-routeros') tags.push('mikrotik');
         if (h.suggestedVendor === 'opnsense' || h.opnsenseDetected) tags.push('opnsense');
@@ -107,7 +108,7 @@ export function SubnetScannerPanel({ creds, onOnboarded, onNotice, onClose }: Su
 
   return (
     <div class="card p-4 space-y-4 border-sky-500/30">
-      <div class="flex items-center justify-between">
+      <div class="flex items-center justify-between gap-3">
         <div>
           <h2 class="font-semibold text-slate-100 text-sm">CIDR Subnet Discovery &amp; Onboarding</h2>
           <p class="text-xs text-slate-400">
@@ -115,40 +116,34 @@ export function SubnetScannerPanel({ creds, onOnboarded, onNotice, onClose }: Su
           </p>
         </div>
         {onClose && (
-          <button onClick={onClose} class="btn-secondary text-xs">
+          <Button variant="secondary" size="sm" onClick={onClose}>
             Close
-          </button>
+          </Button>
         )}
       </div>
 
       {localError && (
-        <div class="p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200">
-          {localError}
-        </div>
+        <NoticeBanner tone="error" message={localError} onDismiss={() => setLocalError(null)} />
       )}
 
       <form onSubmit={handleScan} class="grid grid-cols-1 md:grid-cols-5 gap-3">
-        <input
-          class="input-field"
+        <Input
           placeholder="CIDR (e.g. 192.168.88.0/24)"
           required
           value={scanCidr}
           onInput={(e) => setScanCidr((e.target as HTMLInputElement).value)}
         />
-        <input
-          class="input-field"
+        <Input
           placeholder="SNMP Community (public)"
           value={scanCommunity}
           onInput={(e) => setScanCommunity((e.target as HTMLInputElement).value)}
         />
-        <input
-          class="input-field"
+        <Input
           placeholder="Target Site"
           value={scanSite}
           onInput={(e) => setScanSite((e.target as HTMLInputElement).value)}
         />
-        <select
-          class="input-field"
+        <Select
           value={scanCredId}
           onChange={(e) => setScanCredId((e.target as HTMLSelectElement).value)}
         >
@@ -158,10 +153,10 @@ export function SubnetScannerPanel({ creds, onOnboarded, onNotice, onClose }: Su
               {c.name} ({c.protocol})
             </option>
           ))}
-        </select>
-        <button type="submit" disabled={scanning} class="btn-primary justify-center">
+        </Select>
+        <Button type="submit" variant="primary" loading={scanning}>
           {scanning ? 'Scanning...' : 'Start Scan'}
-        </button>
+        </Button>
       </form>
 
       {discovered.length > 0 && (
@@ -169,19 +164,20 @@ export function SubnetScannerPanel({ creds, onOnboarded, onNotice, onClose }: Su
           <div class="flex items-center justify-between text-xs text-slate-400">
             <span>Found {discovered.length} host(s)</span>
             {selectedUnmanaged.length > 0 && (
-              <button
-                disabled={onboarding}
+              <Button
+                variant="primary"
+                size="sm"
+                loading={onboarding}
                 onClick={() => onboardHosts(selectedUnmanaged)}
-                class="btn-primary text-xs"
               >
                 {onboarding ? 'Adding...' : `Add Selected (${selectedUnmanaged.length})`}
-              </button>
+              </Button>
             )}
           </div>
 
           <div class="overflow-x-auto rounded-lg border border-slate-800">
             <table class="w-full text-xs text-left">
-              <thead class="uppercase text-slate-400 bg-slate-950 border-b border-slate-800">
+              <thead class="table-head">
                 <tr>
                   <th class="px-3 py-2 w-8" />
                   <th class="px-3 py-2">IP Address</th>
@@ -211,39 +207,60 @@ export function SubnetScannerPanel({ creds, onOnboarded, onNotice, onClose }: Su
                       <div>{h.hostname ?? '—'}</div>
                       {h.sysDescr && <div class="text-[11px] text-slate-500 truncate max-w-xs">{h.sysDescr}</div>}
                     </td>
-                    <td class="px-3 py-2 text-emerald-400">{h.pingReachable ? `${h.latencyMs} ms` : 'TCP/UDP'}</td>
-                    <td class="px-3 py-2 space-x-1">
-                      {h.proxmoxDetected && (
-                        <span class="px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-200 font-semibold">
-                          Proxmox :{h.httpsPort ?? 8006}
-                        </span>
-                      )}
-                      {h.opnsenseDetected && (
-                        <span class="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 font-semibold">
-                          OPNsense :{h.httpsPort ?? 443}
-                        </span>
-                      )}
-                      {h.snmpOpen && <span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">SNMP</span>}
-                      {h.sshOpen && <span class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">SSH</span>}
-                      {h.winBoxOpen && (
-                        <span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">MikroTik WinBox</span>
-                      )}
-                      {!h.proxmoxDetected && !h.opnsenseDetected && !h.snmpOpen && !h.sshOpen && !h.winBoxOpen && <span class="text-slate-500">ICMP</span>}
+                    <td class="px-3 py-2 text-emerald-400 tabular">
+                      {h.pingReachable ? `${h.latencyMs} ms` : 'TCP/UDP'}
+                    </td>
+                    <td class="px-3 py-2">
+                      <div class="flex flex-wrap items-center gap-1">
+                        {h.proxmoxDetected && (
+                          <Badge variant="hw" size="xs" class="font-semibold">
+                            Proxmox :{h.httpsPort ?? 8006}
+                          </Badge>
+                        )}
+                        {h.opnsenseDetected && (
+                          <Badge variant="warning" size="xs" class="font-semibold">
+                            OPNsense :{h.httpsPort ?? 443}
+                          </Badge>
+                        )}
+                        {h.snmpOpen && (
+                          <Badge variant="success" size="xs">
+                            SNMP
+                          </Badge>
+                        )}
+                        {h.sshOpen && (
+                          <Badge variant="info" size="xs">
+                            SSH
+                          </Badge>
+                        )}
+                        {h.winBoxOpen && (
+                          <Badge variant="warning" size="xs">
+                            MikroTik WinBox
+                          </Badge>
+                        )}
+                        {!h.proxmoxDetected && !h.opnsenseDetected && !h.snmpOpen && !h.sshOpen && !h.winBoxOpen && (
+                          <Badge variant="neutral" size="xs">
+                            ICMP
+                          </Badge>
+                        )}
+                      </div>
                     </td>
                     <td class="px-3 py-2 font-mono text-slate-400">
                       {h.suggestedDriver} · {h.suggestedVendor}
                     </td>
                     <td class="px-3 py-2 text-right">
                       {h.alreadyManaged ? (
-                        <span class="text-slate-500">Managed</span>
+                        <Badge variant="neutral" size="xs">
+                          Managed
+                        </Badge>
                       ) : (
-                        <button
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           disabled={onboarding}
-                          class="btn-secondary text-xs"
                           onClick={() => onboardHosts([h])}
                         >
                           + Add
-                        </button>
+                        </Button>
                       )}
                     </td>
                   </tr>

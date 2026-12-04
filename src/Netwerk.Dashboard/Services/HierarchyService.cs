@@ -6,12 +6,93 @@ namespace Netwerk.Dashboard.Services;
 
 public sealed partial class DashboardDataService
 {
-    public HierarchyOverviewDto GetHierarchyOverview()
+    private sealed record UnifiedPortPeer(
+        string? ConnectedToDeviceId,
+        string? ConnectedToLabel,
+        string? ConnectedToInterface,
+        string? LinkProtocol,
+        string? CableType,
+        int Priority);
+
+    public HierarchyOverviewDto GetHierarchyOverview(
+        string? site = null,
+        int? vlanId = null,
+        string? search = null,
+        int? page = null,
+        int? pageSize = null)
     {
         var states = GetDeviceStates();
+        var cacheKey = ComputeStateCacheKey(states);
+        var full = _cachedHierarchy;
+        if (full is null || !string.Equals(_cachedHierarchyKey, cacheKey, StringComparison.Ordinal))
+        {
+            full = BuildFullHierarchyOverview(states);
+            _cachedHierarchy = full;
+            _cachedHierarchyKey = cacheKey;
+        }
+
+        if (string.IsNullOrWhiteSpace(site) &&
+            !vlanId.HasValue &&
+            string.IsNullOrWhiteSpace(search) &&
+            !page.HasValue &&
+            !pageSize.HasValue)
+        {
+            return full;
+        }
+
+        return ProjectHierarchyOverview(full, site, vlanId, search, page, pageSize);
+    }
+
+    private HierarchyOverviewDto BuildFullHierarchyOverview(IReadOnlyList<DeviceRuntimeState> states)
+    {
         var networksOverview = GetNetworksOverview();
+        var topology = GetTopologyGraph(includeHosts: true);
         var vlanNames = networksOverview.Vlans
             .ToDictionary(v => v.VlanId, v => v.VlanName);
+
+        // Build unified port -> peer lookup from TopologyGraph edges so Hierarchy/Interfaces
+        // never contradict Topology (including FDB, manual, Proxmox, and reverse LLDP links).
+        var topoNodesById = topology.Nodes.ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
+        var topoPeerByPort = new Dictionary<string, UnifiedPortPeer>(StringComparer.OrdinalIgnoreCase);
+
+        static int ProtocolPriority(string? protocol) => (protocol ?? string.Empty).ToLowerInvariant() switch
+        {
+            "manual" => 5,
+            "lldp" or "cdp" or "mndp" => 4,
+            "proxmox-bridge" => 3,
+            "fdb" => 1,
+            _ => 2
+        };
+
+        void RegisterTopoPeer(string localId, string localIf, string remoteId, string remoteIf, TopologyEdgeDto edge)
+        {
+            if (string.IsNullOrWhiteSpace(localId) || string.IsNullOrWhiteSpace(localIf))
+            {
+                return;
+            }
+
+            topoNodesById.TryGetValue(remoteId, out var remoteNode);
+            var key = $"{localId}:{localIf}";
+            var priority = ProtocolPriority(edge.Protocol);
+            if (topoPeerByPort.TryGetValue(key, out var existing) && existing.Priority >= priority)
+            {
+                return;
+            }
+
+            topoPeerByPort[key] = new UnifiedPortPeer(
+                ConnectedToDeviceId: remoteNode is { IsManaged: true } ? remoteNode.Id : null,
+                ConnectedToLabel: remoteNode?.Label ?? remoteId,
+                ConnectedToInterface: remoteIf,
+                LinkProtocol: edge.Protocol,
+                CableType: edge.CableType,
+                Priority: priority);
+        }
+
+        foreach (var edge in topology.Edges)
+        {
+            RegisterTopoPeer(edge.Source, edge.SourceInterface, edge.Target, edge.TargetInterface, edge);
+            RegisterTopoPeer(edge.Target, edge.TargetInterface, edge.Source, edge.SourceInterface, edge);
+        }
 
         var deviceByHost = states
             .Where(s => !string.IsNullOrWhiteSpace(s.Device.Host))
@@ -94,7 +175,9 @@ public sealed partial class DashboardDataService
                     .ToList();
 
                 neighborsByIf.TryGetValue(iface.Name, out var nbr);
-                string? connectedDeviceId = nbr?.RemoteDeviceId;
+                topoPeerByPort.TryGetValue($"{st.Device.Id}:{iface.Name}", out var topoPeer);
+
+                string? connectedDeviceId = topoPeer?.ConnectedToDeviceId ?? nbr?.RemoteDeviceId;
                 if (string.IsNullOrWhiteSpace(connectedDeviceId) && nbr is not null)
                 {
                     if (!string.IsNullOrWhiteSpace(nbr.RemoteAddress) && deviceByHost.TryGetValue(nbr.RemoteAddress, out var byIp))
@@ -106,6 +189,12 @@ public sealed partial class DashboardDataService
                         connectedDeviceId = byN.Device.Id;
                     }
                 }
+
+                var connectedLabel = topoPeer?.ConnectedToLabel ?? nbr?.RemoteSystemName ?? nbr?.RemoteAddress;
+                var connectedInterface = topoPeer?.ConnectedToInterface ?? nbr?.RemoteInterface;
+                var linkProtocol = topoPeer?.LinkProtocol ?? nbr?.Protocol;
+                var cableType = topoPeer?.CableType ??
+                    InferCableType(iface.Name, connectedInterface, linkProtocol, iface.SpeedMbps, iface.MediaType);
 
                 allInterfaces.Add(new HierarchyInterfaceDto
                 {
@@ -127,6 +216,14 @@ public sealed partial class DashboardDataService
                     OutOctets = iface.OutOctets,
                     InErrors = iface.InErrors,
                     OutErrors = iface.OutErrors,
+                    InDiscards = iface.InDiscards,
+                    OutDiscards = iface.OutDiscards,
+                    RxBps = iface.RxBps,
+                    TxBps = iface.TxBps,
+                    UtilizationPercent = iface.UtilizationPercent,
+                    Duplex = iface.Duplex,
+                    MediaType = iface.MediaType,
+                    CableType = cableType,
                     Mode = mode,
                     Pvid = pvid,
                     TaggedVlans = tagged,
@@ -135,9 +232,9 @@ public sealed partial class DashboardDataService
                     IngressFiltering = ingressFiltering,
                     IpAddresses = ifIps,
                     ConnectedToDeviceId = connectedDeviceId,
-                    ConnectedToLabel = nbr?.RemoteSystemName ?? nbr?.RemoteAddress,
-                    ConnectedToInterface = nbr?.RemoteInterface,
-                    LinkProtocol = nbr?.Protocol,
+                    ConnectedToLabel = connectedLabel,
+                    ConnectedToInterface = connectedInterface,
+                    LinkProtocol = linkProtocol,
                     FdbMacs = fdbByIf.GetValueOrDefault(iface.Name) ?? []
                 });
             }
@@ -157,6 +254,7 @@ public sealed partial class DashboardDataService
                 int? pvid = memberships.FirstOrDefault(m => m.IsPvid)?.VlanId ?? (untagged.Count > 0 ? untagged[0] : (int?)null);
                 if (pvid == 0) pvid = null;
 
+                topoPeerByPort.TryGetValue($"{st.Device.Id}:{extraIfName}", out var extraTopoPeer);
                 allInterfaces.Add(new HierarchyInterfaceDto
                 {
                     DeviceId = st.Device.Id,
@@ -170,6 +268,7 @@ public sealed partial class DashboardDataService
                     IsBridge = isBridge,
                     AdminStatus = "up",
                     OperStatus = st.IsOnline ? "up" : "unknown",
+                    CableType = extraTopoPeer?.CableType ?? InferCableType(extraIfName, extraTopoPeer?.ConnectedToInterface, extraTopoPeer?.LinkProtocol),
                     Mode = memberships.FirstOrDefault()?.Mode ?? "routed",
                     Pvid = pvid,
                     TaggedVlans = tagged,
@@ -177,6 +276,10 @@ public sealed partial class DashboardDataService
                     FrameTypes = memberships.Select(m => m.FrameTypes).FirstOrDefault(f => !string.IsNullOrWhiteSpace(f)),
                     IngressFiltering = memberships.Select(m => m.IngressFiltering).FirstOrDefault(f => f.HasValue),
                     IpAddresses = (ipsByIf.GetValueOrDefault(extraIfName) ?? []).Select(ip => $"{ip.IpAddress}/{ip.PrefixLength}").Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                    ConnectedToDeviceId = extraTopoPeer?.ConnectedToDeviceId,
+                    ConnectedToLabel = extraTopoPeer?.ConnectedToLabel,
+                    ConnectedToInterface = extraTopoPeer?.ConnectedToInterface,
+                    LinkProtocol = extraTopoPeer?.LinkProtocol,
                     FdbMacs = fdbByIf.GetValueOrDefault(extraIfName) ?? []
                 });
             }
@@ -207,6 +310,12 @@ public sealed partial class DashboardDataService
                     }
 
                     var isRunning = guest.Status.Equals("running", StringComparison.OrdinalIgnoreCase);
+                    var nicTagged = nic.TrunkVlans.Distinct().OrderBy(v => v).ToList();
+                    var nicUntagged = nic.VlanId.HasValue ? new List<int> { nic.VlanId.Value } : new List<int>();
+                    var nicMode = nicTagged.Count > 0
+                        ? (nic.VlanId.HasValue ? "hybrid" : "trunk")
+                        : "access";
+
                     allInterfaces.Add(new HierarchyInterfaceDto
                     {
                         DeviceId = st.Device.Id,
@@ -222,9 +331,12 @@ public sealed partial class DashboardDataService
                         MacAddress = nic.MacAddress,
                         AdminStatus = "up",
                         OperStatus = isRunning ? "up" : "down",
-                        Mode = nic.VlanId.HasValue ? "access" : "trunk",
+                        CableType = "virtual",
+                        MediaType = "virtual",
+                        Mode = nicMode,
                         Pvid = nic.VlanId,
-                        UntaggedVlans = nic.VlanId.HasValue ? [nic.VlanId.Value] : [],
+                        TaggedVlans = nicTagged,
+                        UntaggedVlans = nicUntagged,
                         IpAddresses = nicIps.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
                         ConnectedToDeviceId = matchedVmState?.Device.Id,
                         ConnectedToLabel = matchedVmState?.Device.Name ?? $"{guest.Type.ToUpperInvariant()} #{guest.Vmid} {guest.Name}",
@@ -464,18 +576,111 @@ public sealed partial class DashboardDataService
             })
             .ToList();
 
+        var orderedInterfaces = allInterfaces
+            .OrderBy(i => i.Site, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(i => i.DeviceName, StringComparer.OrdinalIgnoreCase)
+            .ThenByDescending(i => i.IsBridge)
+            .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var orderedIps = ipMap.Values
+            .OrderBy(ip => Version.TryParse(ip.IpAddress, out var v) ? v : new Version(0, 0, 0, 0))
+            .ToList();
+
         return new HierarchyOverviewDto
         {
             Locations = locations,
-            Interfaces = allInterfaces
-                .OrderBy(i => i.Site, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(i => i.DeviceName, StringComparer.OrdinalIgnoreCase)
-                .ThenByDescending(i => i.IsBridge)
-                .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
-                .ToList(),
-            Ips = ipMap.Values
-                .OrderBy(ip => Version.TryParse(ip.IpAddress, out var v) ? v : new Version(0, 0, 0, 0))
-                .ToList()
+            Interfaces = orderedInterfaces,
+            Ips = orderedIps,
+            TotalInterfaces = orderedInterfaces.Count,
+            TotalIps = orderedIps.Count
+        };
+    }
+
+    private static HierarchyOverviewDto ProjectHierarchyOverview(
+        HierarchyOverviewDto full,
+        string? site,
+        int? vlanId,
+        string? search,
+        int? page,
+        int? pageSize)
+    {
+        IEnumerable<HierarchyInterfaceDto> ifQuery = full.Interfaces;
+        IEnumerable<HierarchyIpDto> ipQuery = full.Ips;
+
+        if (!string.IsNullOrWhiteSpace(site))
+        {
+            var targetSite = site.Trim();
+            ifQuery = ifQuery.Where(i => i.Site.Equals(targetSite, StringComparison.OrdinalIgnoreCase));
+            ipQuery = ipQuery.Where(ip => ip.Site.Equals(targetSite, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (vlanId.HasValue)
+        {
+            var vid = vlanId.Value;
+            ifQuery = ifQuery.Where(i =>
+                i.Pvid == vid ||
+                i.TaggedVlans.Contains(vid) ||
+                i.UntaggedVlans.Contains(vid));
+            ipQuery = ipQuery.Where(ip => ip.VlanId == vid);
+        }
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var q = search.Trim();
+            var parsedVlan = int.TryParse(q.Replace("vlan", string.Empty, StringComparison.OrdinalIgnoreCase).Trim(), out var qVid)
+                ? (int?)qVid
+                : null;
+
+            ifQuery = ifQuery.Where(i =>
+                i.DeviceName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                i.Name.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                i.Site.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                i.Mode.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrWhiteSpace(i.Description) && i.Description.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(i.MacAddress) && i.MacAddress.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(i.BridgeName) && i.BridgeName.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(i.ConnectedToLabel) && i.ConnectedToLabel.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(i.ConnectedToInterface) && i.ConnectedToInterface.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(i.LinkProtocol) && i.LinkProtocol.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(i.CableType) && i.CableType.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                i.IpAddresses.Any(ip => ip.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                i.FdbMacs.Any(m => m.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (parsedVlan.HasValue && (i.Pvid == parsedVlan.Value || i.TaggedVlans.Contains(parsedVlan.Value) || i.UntaggedVlans.Contains(parsedVlan.Value))));
+
+            ipQuery = ipQuery.Where(ip =>
+                ip.IpAddress.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                ip.DeviceName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                ip.Site.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                ip.Source.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrWhiteSpace(ip.NetworkCidr) && ip.NetworkCidr.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(ip.InterfaceName) && ip.InterfaceName.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(ip.BridgeName) && ip.BridgeName.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(ip.VlanName) && ip.VlanName.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                ip.MacAddresses.Any(m => m.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                (parsedVlan.HasValue && ip.VlanId == parsedVlan.Value));
+        }
+
+        var filteredInterfaces = ifQuery.ToList();
+        var filteredIps = ipQuery.ToList();
+        var totalInterfaces = filteredInterfaces.Count;
+        var totalIps = filteredIps.Count;
+
+        if (page.HasValue || pageSize.HasValue)
+        {
+            var p = Math.Max(1, page ?? 1);
+            var ps = Math.Clamp(pageSize ?? 50, 1, 500);
+            filteredInterfaces = filteredInterfaces.Skip((p - 1) * ps).Take(ps).ToList();
+            filteredIps = filteredIps.Skip((p - 1) * ps).Take(ps).ToList();
+        }
+
+        return new HierarchyOverviewDto
+        {
+            Locations = full.Locations,
+            Interfaces = filteredInterfaces,
+            Ips = filteredIps,
+            TotalInterfaces = totalInterfaces,
+            TotalIps = totalIps
         };
     }
 

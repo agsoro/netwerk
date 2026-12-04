@@ -42,6 +42,7 @@ public sealed class DevicePollResult
     public List<InterfaceIpAddress> IpAddresses { get; set; } = [];
     public List<ProxmoxGuestInfo> ProxmoxGuests { get; set; } = [];
     public List<DhcpHostEntry> DhcpHosts { get; set; } = [];
+    public List<RouteEntry> Routes { get; set; } = [];
     public Dictionary<string, string> ExtendedProperties { get; set; } = [];
     public string? Error { get; set; }
     public DateTimeOffset PolledAt { get; set; } = DateTimeOffset.UtcNow;

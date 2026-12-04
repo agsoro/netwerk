@@ -195,6 +195,10 @@ public sealed partial class DashboardDataService
             ScheduledTests = _tests.GetDefinitions().Count(t => t.Enabled),
             TotalPolls = Interlocked.Read(ref _totalPolls),
             LastPollCycleAt = _lastPollCycleAt,
+            LastPollDurationMs = Interlocked.Read(ref _lastPollDurationMs),
+            PollConcurrency = Math.Clamp(_config.Polling.MaxConcurrency, 4, 128),
+            PollErrorCount = Volatile.Read(ref _lastPollErrorCount),
+            ConfigRestartRequired = _configRestartRequired,
             InfluxDbEnabled = _telemetry.IsEnabled,
             InfluxDbHealthy = _telemetry.IsHealthy,
             SqliteStatus = "ok"

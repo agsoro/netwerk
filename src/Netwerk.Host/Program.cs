@@ -54,28 +54,28 @@ public static class Program
 
         var pollLoop = RunPeriodicLoopAsync(
             "Poller",
-            TimeSpan.FromSeconds(config.Polling.DefaultPollIntervalSeconds),
+            () => TimeSpan.FromSeconds(Math.Max(5, config.Polling.DefaultPollIntervalSeconds)),
             () => data.PollAllDevicesAsync(cts.Token),
             runImmediately: true,
             cts.Token);
 
         var testLoop = RunPeriodicLoopAsync(
             "TestScheduler",
-            TimeSpan.FromSeconds(config.Polling.TestSchedulerTickSeconds),
+            () => TimeSpan.FromSeconds(Math.Max(5, config.Polling.TestSchedulerTickSeconds)),
             () => data.RunDueScheduledTestsAsync(cts.Token),
             runImmediately: false,
             cts.Token);
 
         var backupLoop = RunPeriodicLoopAsync(
             "BackupScheduler",
-            TimeSpan.FromMinutes(config.Polling.BackupIntervalMinutes),
+            () => TimeSpan.FromMinutes(Math.Max(5, config.Polling.BackupIntervalMinutes)),
             () => data.CaptureAllBackupsAsync(cts.Token),
             runImmediately: false,
             cts.Token);
 
         var crawlLoop = RunPeriodicLoopAsync(
             "AutoCrawl",
-            TimeSpan.FromMinutes(Math.Max(5, config.Polling.AutoCrawlIntervalMinutes)),
+            () => TimeSpan.FromMinutes(Math.Max(5, config.Polling.AutoCrawlIntervalMinutes)),
             async () =>
             {
                 if (config.Polling.AutoCrawlEnabled)
@@ -205,7 +205,7 @@ public static class Program
 
     private static async Task RunPeriodicLoopAsync(
         string name,
-        TimeSpan interval,
+        Func<TimeSpan> getInterval,
         Func<Task> action,
         bool runImmediately,
         CancellationToken ct)
@@ -222,11 +222,18 @@ public static class Program
             }
         }
 
-        using var timer = new PeriodicTimer(interval);
         try
         {
-            while (await timer.WaitForNextTickAsync(ct))
+            while (!ct.IsCancellationRequested)
             {
+                var delay = getInterval();
+                if (delay < TimeSpan.FromSeconds(1))
+                {
+                    delay = TimeSpan.FromSeconds(1);
+                }
+
+                await Task.Delay(delay, ct);
+
                 try
                 {
                     await action();

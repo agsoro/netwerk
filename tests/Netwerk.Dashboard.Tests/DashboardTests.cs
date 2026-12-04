@@ -1,7 +1,10 @@
 using System.Net;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Netwerk.Core;
 using Netwerk.Dashboard;
+using Netwerk.Dashboard.Controllers;
 using Netwerk.Dashboard.Services;
 using Netwerk.Drivers;
 using Netwerk.Storage;
@@ -838,5 +841,189 @@ public sealed class DashboardTests : IDisposable
         Assert.False(svc.ShouldPollDevice(pingHost, t0.AddMinutes(29)));
         Assert.True(svc.ShouldPollDevice(pingHost, t0.AddMinutes(30)));
         Assert.True(svc.ShouldPollDevice(snmpSwitch, t0.AddSeconds(30)));
+    }
+
+    [Fact]
+    public void DashboardDataService_TracesAtoBPath_WithCablingTypesVlanContinuityClusteringAndSearch()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-path.db"), new PassThroughSecretProtector());
+        var pve = inv.UpsertDevice(new ManagedDevice { Id = "pve1", Name = "pve-01", Host = "10.0.1.10", Site = "Rack-A", DriverType = "proxmox-api", VendorProfile = "proxmox-ve" });
+        var sw = inv.UpsertDevice(new ManagedDevice { Id = "sw1", Name = "sw-rack2", Host = "10.0.1.2", Site = "Rack-A", DriverType = "snmp+ssh", VendorProfile = "mikrotik-routeros" });
+        var fw = inv.UpsertDevice(new ManagedDevice { Id = "fw1", Name = "core-fw", Host = "10.0.1.1", Site = "Core", DriverType = "opnsense-api", VendorProfile = "opnsense" });
+
+        inv.AddManualTopologyLink(new ManualTopologyLink
+        {
+            SourceDeviceId = pve.Id,
+            SourceInterface = "ens1f0",
+            TargetDeviceId = sw.Id,
+            TargetInterface = "sfp-sfpplus1",
+            CableType = "fiber"
+        });
+        inv.AddManualTopologyLink(new ManualTopologyLink
+        {
+            SourceDeviceId = sw.Id,
+            SourceInterface = "sfp-sfpplus24",
+            TargetDeviceId = fw.Id,
+            TargetInterface = "ix0",
+            CableType = "fiber"
+        });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-path.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-path.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-path.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-path.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-path.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        svc.GetDeviceState(pve.Id)!.Interfaces =
+        [
+            new DeviceInterface { Name = "ens1f0", OperStatus = "up", SpeedMbps = 10000, TaggedVlans = [20, 30], MediaType = "fiber" }
+        ];
+        svc.GetDeviceState(sw.Id)!.Interfaces =
+        [
+            new DeviceInterface { Name = "sfp-sfpplus1", OperStatus = "up", SpeedMbps = 10000, TaggedVlans = [20, 30], MediaType = "fiber" },
+            new DeviceInterface { Name = "sfp-sfpplus24", OperStatus = "up", SpeedMbps = 10000, TaggedVlans = [20], MediaType = "fiber" }
+        ];
+        svc.GetDeviceState(fw.Id)!.Interfaces =
+        [
+            new DeviceInterface { Name = "ix0", OperStatus = "up", SpeedMbps = 10000, TaggedVlans = [20], MediaType = "fiber" }
+        ];
+
+        var trace = svc.TraceTopologyPath("pve-01", "10.0.1.1");
+        Assert.NotNull(trace.FromNode);
+        Assert.NotNull(trace.ToNode);
+        Assert.NotEmpty(trace.Paths);
+        var path = trace.Paths[0];
+        Assert.Equal(2, path.Hops.Count);
+        Assert.Equal("ens1f0", path.Hops[0].EgressPort);
+        Assert.Equal("sfp-sfpplus1", path.Hops[0].IngressPort);
+        Assert.Equal("fiber", path.Hops[0].CableType);
+        Assert.Contains(20, path.EndToEndVlans);
+        Assert.Contains(path.DroppedVlans, d => d.VlanId == 30);
+        Assert.True(trace.PathNodes.Count >= 3);
+
+        // Site clustering collapses Rack-A and Core into cluster nodes with an aggregated inter-site trunk edge
+        var clustered = svc.GetTopologyGraph(clusterSites: true);
+        Assert.Equal(2, clustered.SiteClusters.Count);
+        Assert.Contains(clustered.Edges, e => e.IsAggregated);
+
+        // Global search finds device by name and IP
+        var search = svc.SearchFleet("core-fw");
+        Assert.Contains(search.Items, i => i.Kind == "device" && i.Id == fw.Id);
+    }
+
+    [Fact]
+    public async Task ApiController_TelemetryTagFiltering_ConfigMaskingAndValidation_ModuleGate_SseAndLinks()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+        cfg.InfluxDb.Token = "super-secret-influx-token";
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-api.db"), new PassThroughSecretProtector());
+        var telemetry = new TelemetryStore(cfg.InfluxDb);
+        var sse = new SseHub();
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-api.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-api.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-api.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-api.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-api.json")),
+            telemetry,
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            sse);
+
+        var controller = new ApiController(svc, new DashboardAuth(cfg), cfg, new ConfigPathHolder(string.Empty))
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+
+        // 1. Telemetry tag filtering happens before applying limit
+        var t0 = DateTimeOffset.UtcNow;
+        var points = new List<TelemetryPointDto>();
+        for (var i = 0; i < 5; i++)
+        {
+            points.Add(new TelemetryPointDto { Timestamp = t0.AddSeconds(i * 2), Measurement = "interface_traffic", DeviceId = "dev1", Tag = "ether1", Field = "rx_bps", Value = 100 + i });
+            points.Add(new TelemetryPointDto { Timestamp = t0.AddSeconds(i * 2 + 1), Measurement = "interface_traffic", DeviceId = "dev1", Tag = "ether2", Field = "rx_bps", Value = 200 + i });
+        }
+        await telemetry.WritePointsAsync(points);
+
+        var telAction = await controller.GetTelemetry(deviceId: "dev1", measurement: "interface_traffic", field: "rx_bps", tag: "ether1", limit: 3);
+        var telOk = Assert.IsType<OkObjectResult>(telAction.Result);
+        var telPoints = Assert.IsAssignableFrom<IReadOnlyList<TelemetryPointDto>>(telOk.Value);
+        Assert.Equal(3, telPoints.Count);
+        Assert.All(telPoints, p => Assert.Equal("ether1", p.Tag));
+        Assert.Equal([102.0, 103.0, 104.0], telPoints.Select(p => p.Value).ToArray());
+
+        // 2. TriggerBackup enforces Modules.Backups gate (403)
+        cfg.Modules.Backups = false;
+        var backupResult = await controller.TriggerBackup("dev1", CancellationToken.None);
+        var backupForbidden = Assert.IsType<ObjectResult>(backupResult);
+        Assert.Equal(StatusCodes.Status403Forbidden, backupForbidden.StatusCode);
+        cfg.Modules.Backups = true;
+
+        // 3. GetConfig masks InfluxDb.Token without mutating backing config; UpdateConfig preserves secret & returns both error + errors on invalid config
+        var getCfgOk = Assert.IsType<OkObjectResult>(controller.GetConfig().Result);
+        var returnedCfg = Assert.IsType<NetwerkConfig>(getCfgOk.Value);
+        Assert.Equal(string.Empty, returnedCfg.InfluxDb.Token);
+        Assert.Equal("super-secret-influx-token", cfg.InfluxDb.Token);
+
+        var invalidCfg = new NetwerkConfig();
+        invalidCfg.Polling.DefaultPollIntervalSeconds = 1; // invalid (< 5)
+        var badCfgResult = Assert.IsType<BadRequestObjectResult>(controller.UpdateConfig(invalidCfg));
+        using (var doc = JsonDocument.Parse(JsonSerializer.Serialize(badCfgResult.Value)))
+        {
+            Assert.True(doc.RootElement.TryGetProperty("error", out var errProp));
+            Assert.False(string.IsNullOrWhiteSpace(errProp.GetString()));
+            Assert.True(doc.RootElement.TryGetProperty("errors", out var errsProp));
+            Assert.True(errsProp.GetArrayLength() >= 1);
+        }
+
+        var validUpdate = new NetwerkConfig();
+        validUpdate.InfluxDb.Enabled = false;
+        validUpdate.InfluxDb.Token = string.Empty;
+        var updateOk = Assert.IsType<OkObjectResult>(controller.UpdateConfig(validUpdate));
+        var updatedDto = Assert.IsType<NetwerkConfig>(updateOk.Value);
+        Assert.Equal(string.Empty, updatedDto.InfluxDb.Token);
+        Assert.Equal("super-secret-influx-token", cfg.InfluxDb.Token);
+
+        // 4. POST devices and DELETE devices/{id} broadcast SSE "device" events
+        var (subId, reader) = sse.Subscribe();
+        try
+        {
+            var upsertAction = controller.CreateOrUpdateDevice(new ManagedDevice { Id = "dev-sse", Name = "SSE-Switch", Host = "10.0.0.99" });
+            Assert.IsType<OkObjectResult>(upsertAction.Result);
+            Assert.True(reader.TryRead(out var upsertMsg));
+            Assert.Contains("event: device", upsertMsg);
+            Assert.Contains("dev-sse", upsertMsg);
+
+            var deleteAction = controller.DeleteDevice("dev-sse");
+            Assert.IsType<OkObjectResult>(deleteAction);
+            Assert.True(reader.TryRead(out var deleteMsg));
+            Assert.Contains("event: device", deleteMsg);
+            Assert.Contains("dev-sse", deleteMsg);
+        }
+        finally
+        {
+            sse.Unsubscribe(subId);
+        }
+
+        // 5. POST topology/links validates non-empty source/target device IDs
+        var badLink1 = controller.AddTopologyLink(new ManualTopologyLink { SourceDeviceId = "", TargetDeviceId = "d2" });
+        Assert.IsType<BadRequestObjectResult>(badLink1.Result);
+        var badLink2 = controller.AddTopologyLink(new ManualTopologyLink { SourceDeviceId = "d1", TargetDeviceId = "   " });
+        Assert.IsType<BadRequestObjectResult>(badLink2.Result);
     }
 }

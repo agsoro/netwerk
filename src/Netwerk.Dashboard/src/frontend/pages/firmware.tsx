@@ -1,9 +1,24 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { Fragment } from 'preact';
+import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import { api } from '../api';
 import { DeviceIcon } from '../components/DeviceIcon';
-import { NoticeBanner, PageHeader } from '../components/ui';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  FilterBar,
+  LoadingState,
+  NoticeBanner,
+  PageHeader,
+  SearchInput,
+  SegmentedControl,
+  StatCard,
+  StatusDot,
+  useToast
+} from '../components/ui';
+import { usePermissions, useSseReload } from '../hooks';
 import { EntityLink, hrefFor } from '../router';
-import { sseClient } from '../sse';
 import type { FirmwareDeviceRow, FirmwareOverview, UserIdentity } from '../types';
 
 type FilterMode = 'all' | 'attention' | 'updates' | 'up-to-date' | 'drift' | 'unknown';
@@ -11,36 +26,36 @@ type FilterMode = 'all' | 'attention' | 'updates' | 'up-to-date' | 'drift' | 'un
 function statusBadge(status: string, rebootRequired: boolean) {
   if (rebootRequired || status === 'reboot-required') {
     return (
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/20 text-rose-300 border border-rose-500/30">
+      <Badge variant="danger" size="sm" dot>
         Reboot Required
-      </span>
+      </Badge>
     );
   }
   if (status === 'update-available') {
     return (
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/20 text-amber-300 border border-amber-500/30">
+      <Badge variant="warning" size="sm" dot>
         Update Available
-      </span>
+      </Badge>
     );
   }
   if (status === 'fleet-drift') {
     return (
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/20 text-sky-300 border border-sky-500/30">
+      <Badge variant="info" size="sm" dot>
         Fleet Drift
-      </span>
+      </Badge>
     );
   }
   if (status === 'up-to-date') {
     return (
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+      <Badge variant="success" size="sm" dot>
         Up to Date
-      </span>
+      </Badge>
     );
   }
   return (
-    <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-800 text-slate-400 border border-slate-700">
+    <Badge variant="neutral" size="sm">
       Unknown
-    </span>
+    </Badge>
   );
 }
 
@@ -53,7 +68,10 @@ export function FirmwarePage({ identity }: { identity: UserIdentity }) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [pollingId, setPollingId] = useState<string | null>(null);
 
-  const load = () => {
+  const { canRunTests } = usePermissions(identity);
+  const toast = useToast();
+
+  const load = useCallback(() => {
     setLoading(true);
     api
       .get<FirmwareOverview>('/firmware')
@@ -61,24 +79,27 @@ export function FirmwarePage({ identity }: { identity: UserIdentity }) {
         setData(res);
         setError(null);
       })
-      .catch((e: Error) => setError(e.message))
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Failed to load firmware status.'))
       .finally(() => setLoading(false));
-  };
+  }, []);
 
   useEffect(() => {
     load();
-    return sseClient.subscribe((ev) => {
-      if (ev === 'device') load();
-    });
-  }, []);
+  }, [load]);
 
-  const pollDevice = async (deviceId: string) => {
+  useSseReload(['device', 'poll_cycle_complete'], load, { debounceMs: 1500 });
+
+  const pollDevice = async (deviceId: string, deviceName: string) => {
     setPollingId(deviceId);
+    setError(null);
     try {
       await api.post(`/devices/${encodeURIComponent(deviceId)}/poll`, {});
+      toast.success(`Firmware check queued for ${deviceName}.`);
       load();
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Poll failed');
+      const msg = e instanceof Error ? e.message : 'Poll failed';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setPollingId(null);
     }
@@ -89,7 +110,12 @@ export function FirmwarePage({ identity }: { identity: UserIdentity }) {
     const q = search.trim().toLowerCase();
     return list.filter((d) => {
       if (filter === 'attention') {
-        if (d.updateStatus !== 'update-available' && d.updateStatus !== 'reboot-required' && d.updateStatus !== 'fleet-drift' && !d.rebootRequired) {
+        if (
+          d.updateStatus !== 'update-available' &&
+          d.updateStatus !== 'reboot-required' &&
+          d.updateStatus !== 'fleet-drift' &&
+          !d.rebootRequired
+        ) {
           return false;
         }
       } else if (filter === 'updates') {
@@ -123,114 +149,106 @@ export function FirmwarePage({ identity }: { identity: UserIdentity }) {
       <PageHeader
         title="Firmware & Updates"
         subtitle="Fleet firmware inventory, pending OS/package updates (OPNsense, Proxmox VE, MikroTik RouterOS), and same-model version drift."
-        actions={<button onClick={load} class="btn-secondary">Refresh</button>}
+        actions={
+          <Button variant="secondary" onClick={load} loading={loading && data !== null}>
+            Refresh
+          </Button>
+        }
       />
 
       {error && <NoticeBanner message={error} tone="error" onDismiss={() => setError(null)} />}
 
-      {/* KPI Summary Cards */}
       <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
-        <div class="card p-4">
-          <div class="text-xs text-slate-400">Tracked Devices</div>
-          <div class="text-2xl font-bold text-slate-100 mt-1">{data?.totalDevices ?? 0}</div>
-        </div>
-        <div class="card p-4">
-          <div class="text-xs text-slate-400">Up to Date</div>
-          <div class="text-2xl font-bold text-emerald-400 mt-1">{data?.upToDateCount ?? 0}</div>
-        </div>
-        <div class="card p-4">
-          <div class="text-xs text-slate-400">Updates Available</div>
-          <div class="text-2xl font-bold text-amber-400 mt-1">
-            {data?.updatesAvailableCount ?? 0}
-            {(data?.totalPendingUpdates ?? 0) > 0 && (
-              <span class="text-xs font-normal text-amber-300/80 ml-1.5">
-                ({data?.totalPendingUpdates} pkg)
-              </span>
-            )}
-          </div>
-        </div>
-        <div class="card p-4">
-          <div class="text-xs text-slate-400">Reboot Required</div>
-          <div class="text-2xl font-bold text-rose-400 mt-1">{data?.rebootRequiredCount ?? 0}</div>
-        </div>
-        <div class="card p-4">
-          <div class="text-xs text-slate-400">Fleet Drift</div>
-          <div class="text-2xl font-bold text-sky-400 mt-1">{data?.fleetDriftCount ?? 0}</div>
-        </div>
-      </div>
-
-      {/* Filters & Search */}
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap gap-1.5">
-          {(
-            [
-              ['all', 'All'],
-              ['attention', 'Needs Attention'],
-              ['updates', 'Updates Available'],
-              ['drift', 'Fleet Drift'],
-              ['up-to-date', 'Up to Date'],
-              ['unknown', 'Unknown']
-            ] as [FilterMode, string][]
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              onClick={() => setFilter(key)}
-              class={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                filter === key
-                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                  : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <input
-          type="text"
-          value={search}
-          onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
-          placeholder="Filter by device, model, version..."
-          class="input-field max-w-xs"
+        <StatCard
+          label="Tracked Devices"
+          value={data?.totalDevices ?? 0}
+          active={filter === 'all'}
+          onClick={() => setFilter('all')}
+        />
+        <StatCard
+          label="Up to Date"
+          value={data?.upToDateCount ?? 0}
+          tone="success"
+          active={filter === 'up-to-date'}
+          onClick={() => setFilter('up-to-date')}
+        />
+        <StatCard
+          label="Updates Available"
+          value={data?.updatesAvailableCount ?? 0}
+          subtext={
+            (data?.totalPendingUpdates ?? 0) > 0 ? `${data?.totalPendingUpdates} pending pkg` : undefined
+          }
+          tone="warning"
+          active={filter === 'updates'}
+          onClick={() => setFilter('updates')}
+        />
+        <StatCard
+          label="Reboot Required"
+          value={data?.rebootRequiredCount ?? 0}
+          tone="danger"
+          active={filter === 'attention'}
+          onClick={() => setFilter('attention')}
+        />
+        <StatCard
+          label="Fleet Drift"
+          value={data?.fleetDriftCount ?? 0}
+          tone="info"
+          active={filter === 'drift'}
+          onClick={() => setFilter('drift')}
         />
       </div>
 
-      {/* Firmware Table */}
-      <div class="card overflow-hidden">
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead class="table-head">
-              <tr>
-                <th class="px-4 py-3">Device</th>
-                <th class="px-4 py-3">Model / Vendor</th>
-                <th class="px-4 py-3">Current Firmware</th>
-                <th class="px-4 py-3">Latest / Target</th>
-                <th class="px-4 py-3">Status</th>
-                <th class="px-4 py-3">Remaining Updates</th>
-                <th class="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-800/80">
-              {loading && !data ? (
+      <FilterBar count={filteredDevices.length} countLabel="device(s)">
+        <SegmentedControl<FilterMode>
+          value={filter}
+          onChange={setFilter}
+          items={[
+            { id: 'all', label: 'All' },
+            { id: 'attention', label: 'Needs Attention' },
+            { id: 'updates', label: 'Updates Available' },
+            { id: 'drift', label: 'Fleet Drift' },
+            { id: 'up-to-date', label: 'Up to Date' },
+            { id: 'unknown', label: 'Unknown' }
+          ]}
+        />
+        <SearchInput
+          value={search}
+          onChange={setSearch}
+          placeholder="Filter by device, model, version..."
+          aria-label="Filter firmware devices"
+        />
+      </FilterBar>
+
+      <Card padding="none" class="overflow-hidden">
+        {loading && !data ? (
+          <LoadingState label="Loading firmware status…" />
+        ) : filteredDevices.length === 0 ? (
+          <EmptyState
+            icon="firmware"
+            title="No matching devices"
+            description="No devices match the selected firmware filter."
+          />
+        ) : (
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="table-head">
                 <tr>
-                  <td colSpan={7} class="px-4 py-8 text-center text-slate-400">
-                    Loading firmware status...
-                  </td>
+                  <th class="px-4 py-3">Device</th>
+                  <th class="px-4 py-3">Model / Vendor</th>
+                  <th class="px-4 py-3">Current Firmware</th>
+                  <th class="px-4 py-3">Latest / Target</th>
+                  <th class="px-4 py-3">Status</th>
+                  <th class="px-4 py-3">Remaining Updates</th>
+                  <th class="px-4 py-3 text-right">Actions</th>
                 </tr>
-              ) : filteredDevices.length === 0 ? (
-                <tr>
-                  <td colSpan={7} class="px-4 py-8 text-center text-slate-400">
-                    No devices match the selected filter.
-                  </td>
-                </tr>
-              ) : (
-                filteredDevices.map((row) => {
+              </thead>
+              <tbody class="divide-y divide-slate-800/80">
+                {filteredDevices.map((row) => {
                   const isExpanded = expandedId === row.deviceId;
                   const hasDetails = row.pendingItems.length > 0 || Boolean(row.summary);
                   return (
-                    <>
+                    <Fragment key={row.deviceId}>
                       <tr
-                        key={row.deviceId}
                         class={`hover:bg-slate-900/60 transition-colors ${hasDetails ? 'cursor-pointer' : ''}`}
                         onClick={() => hasDetails && toggleExpand(row)}
                       >
@@ -245,16 +263,18 @@ export function FirmwarePage({ identity }: { identity: UserIdentity }) {
                               size={20}
                             />
                             <div>
-                              <EntityLink href={hrefFor.device(row.deviceId)} class="font-medium text-slate-100 hover:text-sky-300 hover:underline flex items-center gap-1.5">
-                                <span
-                                  class={`w-2 h-2 rounded-full ${
-                                    row.isOnline ? 'bg-emerald-400' : 'bg-rose-500'
-                                  }`}
-                                />
+                              <EntityLink
+                                href={hrefFor.device(row.deviceId)}
+                                class="font-medium text-slate-100 hover:text-sky-300 hover:underline flex items-center gap-1.5"
+                              >
+                                <StatusDot online={row.isOnline} size="sm" />
                                 {row.deviceName}
                               </EntityLink>
                               <div class="text-[11px] font-mono text-slate-500 flex items-center gap-1.5">
-                                <EntityLink href={hrefFor.location(row.site || 'default')} class="hover:text-sky-300 hover:underline font-sans">
+                                <EntityLink
+                                  href={hrefFor.location(row.site || 'default')}
+                                  class="hover:text-sky-300 hover:underline font-sans"
+                                >
                                   {row.site || 'default'}
                                 </EntityLink>
                                 <span>·</span>
@@ -281,22 +301,22 @@ export function FirmwarePage({ identity }: { identity: UserIdentity }) {
                             <span class="text-slate-500">—</span>
                           )}
                           {row.channel && (
-                            <span class="ml-1.5 px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-400">
+                            <Badge variant="neutral" size="xs" class="ml-1.5 font-sans">
                               {row.channel}
-                            </span>
+                            </Badge>
                           )}
                         </td>
                         <td class="px-4 py-3">{statusBadge(row.updateStatus, row.rebootRequired)}</td>
                         <td class="px-4 py-3">
                           {row.updatesAvailable > 0 ? (
-                            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-500/30 font-medium">
+                            <Badge variant="warning" size="sm">
                               {row.updatesAvailable} {row.updatesAvailable === 1 ? 'update' : 'updates'}
                               {row.pendingItems.length > 0 && (
-                                <span class="text-[10px] text-amber-300/80 ml-0.5">
+                                <span class="text-[10px] opacity-80 ml-0.5">
                                   {isExpanded ? '▲' : '▼'}
                                 </span>
                               )}
-                            </span>
+                            </Badge>
                           ) : row.updateStatus === 'up-to-date' ? (
                             <span class="text-emerald-400/80">0 remaining</span>
                           ) : (
@@ -309,23 +329,22 @@ export function FirmwarePage({ identity }: { identity: UserIdentity }) {
                           )}
                         </td>
                         <td class="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                          {identity.permissions.canRunTests && (
-                            <button
-                              onClick={() => pollDevice(row.deviceId)}
-                              disabled={pollingId === row.deviceId}
-                              class="btn-secondary text-[11px] px-2.5 py-1"
+                          {canRunTests && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => pollDevice(row.deviceId, row.deviceName)}
+                              loading={pollingId === row.deviceId}
                             >
                               {pollingId === row.deviceId ? 'Checking...' : 'Check Now'}
-                            </button>
+                            </Button>
                           )}
                         </td>
                       </tr>
                       {isExpanded && hasDetails && (
-                        <tr key={`${row.deviceId}-details`} class="bg-slate-950/70">
+                        <tr class="bg-slate-950/70">
                           <td colSpan={7} class="px-6 py-3">
-                            {row.summary && (
-                              <div class="text-xs text-slate-300 mb-2">{row.summary}</div>
-                            )}
+                            {row.summary && <div class="text-xs text-slate-300 mb-2">{row.summary}</div>}
                             {row.pendingItems.length > 0 && (
                               <div class="space-y-1">
                                 <div class="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
@@ -347,14 +366,14 @@ export function FirmwarePage({ identity }: { identity: UserIdentity }) {
                           </td>
                         </tr>
                       )}
-                    </>
+                    </Fragment>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
     </div>
   );
 }

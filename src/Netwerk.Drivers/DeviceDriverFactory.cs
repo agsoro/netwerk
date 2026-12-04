@@ -34,6 +34,57 @@ public sealed class CompositeSnmpSshDriver : INetworkDeviceDriver, IConfigBackup
         var snmp = snmpTask.Result;
         var ssh = sshTask.Result;
 
+        var interfaces = snmp.Interfaces.Count > 0 ? snmp.Interfaces : ssh.Interfaces;
+        var vlans = ssh.Vlans.Count > 0 ? ssh.Vlans : snmp.Vlans;
+
+        if (ssh.Vlans.Count > 0 && interfaces.Count > 0)
+        {
+            foreach (var iface in interfaces)
+            {
+                iface.Pvid = null;
+                iface.TaggedVlans.Clear();
+                iface.UntaggedVlans.Clear();
+            }
+
+            var ifaceByName = interfaces
+                .GroupBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            foreach (var m in ssh.Vlans)
+            {
+                if (!ifaceByName.TryGetValue(m.InterfaceName, out var iface))
+                {
+                    continue;
+                }
+
+                if (m.IsPvid)
+                {
+                    iface.Pvid = m.VlanId;
+                }
+
+                if (m.IsTagged)
+                {
+                    if (!iface.TaggedVlans.Contains(m.VlanId))
+                    {
+                        iface.TaggedVlans.Add(m.VlanId);
+                    }
+                }
+                else
+                {
+                    if (!iface.UntaggedVlans.Contains(m.VlanId))
+                    {
+                        iface.UntaggedVlans.Add(m.VlanId);
+                    }
+                }
+            }
+        }
+
+        var mergedProps = new Dictionary<string, string>(snmp.ExtendedProperties, StringComparer.OrdinalIgnoreCase);
+        foreach (var (k, v) in ssh.ExtendedProperties)
+        {
+            mergedProps[k] = v;
+        }
+
         var merged = new DevicePollResult
         {
             DeviceId = device.Id,
@@ -47,13 +98,14 @@ public sealed class CompositeSnmpSshDriver : INetworkDeviceDriver, IConfigBackup
             CpuLoadPercent = ssh.CpuLoadPercent ?? snmp.CpuLoadPercent,
             MemoryUsagePercent = ssh.MemoryUsagePercent ?? snmp.MemoryUsagePercent,
             TemperatureCelsius = ssh.TemperatureCelsius ?? snmp.TemperatureCelsius,
-            Interfaces = snmp.Interfaces.Count > 0 ? snmp.Interfaces : ssh.Interfaces,
-            Vlans = ssh.Vlans.Count > 0 ? ssh.Vlans : snmp.Vlans,
+            Interfaces = interfaces,
+            Vlans = vlans,
             Neighbors = MergeNeighbors(snmp.Neighbors, ssh.Neighbors),
             MacTable = ssh.MacTable.Count > 0 ? ssh.MacTable : snmp.MacTable,
             ArpTable = MergeArp(snmp.ArpTable, ssh.ArpTable),
             IpAddresses = MergeIpAddresses(snmp.IpAddresses, ssh.IpAddresses),
-            ExtendedProperties = ssh.ExtendedProperties.Count > 0 ? ssh.ExtendedProperties : snmp.ExtendedProperties,
+            Routes = ssh.Routes.Count > 0 ? ssh.Routes : snmp.Routes,
+            ExtendedProperties = mergedProps,
             PolledAt = DateTimeOffset.UtcNow
         };
 

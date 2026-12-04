@@ -7,7 +7,27 @@ namespace Netwerk.Dashboard.Controllers;
 public sealed partial class ApiController
 {
     [HttpGet("devices")]
-    public ActionResult<IReadOnlyList<DeviceRuntimeState>> GetDevices() => Ok(_data.GetDeviceStates());
+    public IActionResult GetDevices(
+        [FromQuery] bool summary = false,
+        [FromQuery] string? site = null,
+        [FromQuery] string? status = null,
+        [FromQuery] string? vendor = null,
+        [FromQuery] string? q = null,
+        [FromQuery] int? page = null,
+        [FromQuery] int? pageSize = null)
+    {
+        if (summary)
+        {
+            if (page.HasValue)
+            {
+                return Ok(_data.GetDeviceSummariesPaged(site, status, vendor, q, page.Value, pageSize ?? 50));
+            }
+
+            return Ok(_data.GetDeviceSummaries(site, status, vendor, q));
+        }
+
+        return Ok(_data.GetDeviceStates());
+    }
 
     [HttpGet("devices/{id}")]
     public ActionResult<DeviceRuntimeState> GetDevice(string id)
@@ -38,7 +58,9 @@ public sealed partial class ApiController
         }
 
         var saved = _data.Inventory.UpsertDevice(device);
+        _data.InvalidateComputedCaches();
         _data.Audit.Record(idt.User, "upsert_device", saved.Name, $"Host={saved.Host}, Driver={saved.DriverType}");
+        _data.Sse.Broadcast("device", new { id = saved.Id, name = saved.Name, action = "upsert" });
         return Ok(saved);
     }
 
@@ -59,6 +81,7 @@ public sealed partial class ApiController
         }
 
         _data.Audit.Record(idt.User, "delete_device", id, "Deleted device");
+        _data.Sse.Broadcast("device", new { id, action = "delete" });
         return Ok(new { ok = true });
     }
 
@@ -103,7 +126,13 @@ public sealed partial class ApiController
     public ActionResult<FirmwareOverviewDto> GetFirmwareOverview() => Ok(_data.GetFirmwareOverview());
 
     [HttpGet("hierarchy")]
-    public ActionResult<HierarchyOverviewDto> GetHierarchyOverview() => Ok(_data.GetHierarchyOverview());
+    public ActionResult<HierarchyOverviewDto> GetHierarchyOverview(
+        [FromQuery] string? site = null,
+        [FromQuery] int? vlan = null,
+        [FromQuery] string? q = null,
+        [FromQuery] int? page = null,
+        [FromQuery] int? pageSize = null) =>
+        Ok(_data.GetHierarchyOverview(site, vlan, q, page, pageSize));
 
     [HttpGet("locations")]
     public ActionResult<IReadOnlyList<NetworkLocation>> GetLocations() => Ok(_data.Inventory.GetLocations());
@@ -123,6 +152,7 @@ public sealed partial class ApiController
         }
 
         var saved = _data.Inventory.UpsertLocation(location);
+        _data.InvalidateComputedCaches();
         _data.Audit.Record(idt.User, "upsert_location", saved.Name, $"Type={saved.LocationType}");
         return Ok(saved);
     }
@@ -141,6 +171,7 @@ public sealed partial class ApiController
             return NotFound();
         }
 
+        _data.InvalidateComputedCaches();
         _data.Audit.Record(idt.User, "delete_location", id, "Deleted location metadata");
         return Ok(new { ok = true });
     }
@@ -161,6 +192,12 @@ public sealed partial class ApiController
     [HttpGet("credentials")]
     public ActionResult<IReadOnlyList<CredentialProfileSummaryDto>> GetCredentials()
     {
+        var perms = CurrentIdentity.Permissions;
+        if (!perms.GetValueOrDefault("canManageInventory") && !perms.GetValueOrDefault("canEditConfig"))
+        {
+            return ForbiddenResult();
+        }
+
         var list = _data.Inventory.GetCredentialProfiles().Select(c => new CredentialProfileSummaryDto
         {
             Id = c.Id,
@@ -234,13 +271,67 @@ public sealed partial class ApiController
     }
 
     [HttpGet("vlans")]
-    public ActionResult<IReadOnlyList<VlanMatrixRow>> GetVlans() => Ok(_data.GetVlanMatrix());
+    public ActionResult<IReadOnlyList<VlanMatrixRow>> GetVlans([FromQuery] string? site = null) =>
+        Ok(_data.GetVlanMatrix(site));
 
     [HttpGet("networks")]
     public ActionResult<NetworksOverviewDto> GetNetworks() => Ok(_data.GetNetworksOverview());
 
     [HttpGet("topology")]
-    public ActionResult<TopologyGraphDto> GetTopology() => Ok(_data.GetTopologyGraph());
+    public ActionResult<TopologyGraphDto> GetTopology(
+        [FromQuery] string? site = null,
+        [FromQuery] int? vlan = null,
+        [FromQuery] bool includeHosts = true,
+        [FromQuery] bool clusterSites = false) =>
+        Ok(_data.GetTopologyGraph(site, vlan, includeHosts, clusterSites));
+
+    [HttpGet("topology/path")]
+    public ActionResult<TopologyPathResponseDto> TraceTopologyPath(
+        [FromQuery] string from = "",
+        [FromQuery] string to = "",
+        [FromQuery] int? vlan = null,
+        [FromQuery] int maxPaths = 3)
+    {
+        if (string.IsNullOrWhiteSpace(from) || string.IsNullOrWhiteSpace(to))
+        {
+            return BadRequest(new { error = "Both 'from' and 'to' query parameters are required." });
+        }
+
+        return Ok(_data.TraceTopologyPath(from, to, vlan, Math.Clamp(maxPaths, 1, 5)));
+    }
+
+    [HttpGet("topology/positions")]
+    public ActionResult<IReadOnlyList<TopologyNodePosition>> GetTopologyPositions([FromQuery] string viewKey = "default") =>
+        Ok(_data.Inventory.GetTopologyPositions(viewKey));
+
+    [HttpPut("topology/positions")]
+    public IActionResult SaveTopologyPositions([FromBody] List<TopologyNodePosition> positions, [FromQuery] string? viewKey = null)
+    {
+        var idt = CurrentIdentity;
+        if (!idt.Permissions.GetValueOrDefault("canManageInventory") && !idt.Permissions.GetValueOrDefault("canEditDashboard"))
+        {
+            return ForbiddenResult();
+        }
+
+        if (positions is null)
+        {
+            return BadRequest(new { error = "Positions payload is required." });
+        }
+
+        if (!string.IsNullOrWhiteSpace(viewKey))
+        {
+            foreach (var p in positions)
+            {
+                if (string.IsNullOrWhiteSpace(p.ViewKey))
+                {
+                    p.ViewKey = viewKey;
+                }
+            }
+        }
+
+        _data.Inventory.UpsertTopologyPositions(positions);
+        return Ok(new { ok = true, count = positions.Count });
+    }
 
     [HttpPost("topology/links")]
     public ActionResult<ManualTopologyLink> AddTopologyLink([FromBody] ManualTopologyLink link)
@@ -251,7 +342,13 @@ public sealed partial class ApiController
             return ForbiddenResult();
         }
 
+        if (link is null || string.IsNullOrWhiteSpace(link.SourceDeviceId) || string.IsNullOrWhiteSpace(link.TargetDeviceId))
+        {
+            return BadRequest(new { error = "Source and target device IDs are required." });
+        }
+
         var saved = _data.Inventory.AddManualTopologyLink(link);
+        _data.InvalidateComputedCaches();
         _data.Audit.Record(idt.User, "add_topology_link", saved.Id, $"{saved.SourceDeviceId} -> {saved.TargetDeviceId}");
         return Ok(saved);
     }
@@ -270,6 +367,7 @@ public sealed partial class ApiController
             return NotFound();
         }
 
+        _data.InvalidateComputedCaches();
         _data.Audit.Record(idt.User, "delete_topology_link", id, "Deleted manual topology link");
         return Ok(new { ok = true });
     }

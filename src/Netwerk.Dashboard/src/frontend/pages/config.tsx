@@ -1,8 +1,24 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
-import { NoticeBanner, PageHeader } from '../components/ui';
+import {
+  Badge,
+  Button,
+  Card,
+  ConfirmDialog,
+  EmptyState,
+  FormField,
+  Input,
+  LoadingState,
+  NoticeBanner,
+  PageHeader,
+  Select,
+  Textarea,
+  useToast
+} from '../components/ui';
+import { useConfirm, usePermissions } from '../hooks';
 import { EntityLink, hrefFor } from '../router';
 import type { AuditLogEntry, CredentialProfileSummary, NetwerkConfigDto, UserIdentity } from '../types';
+import { TOPOLOGY_POSITIONS_KEY } from './topology/topologyUtils';
 
 const EMPTY_CRED_FORM = {
   id: '',
@@ -24,28 +40,58 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
   const [credForm, setCredForm] = useState(EMPTY_CRED_FORM);
   const [cfg, setCfg] = useState<NetwerkConfigDto | null>(null);
   const [audit, setAudit] = useState<AuditLogEntry[]>([]);
-  const [msg, setMsg] = useState<string | null>(null);
-  const [confirmClearDevices, setConfirmClearDevices] = useState(false);
-  const [clearingDevices, setClearingDevices] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [savingCred, setSavingCred] = useState(false);
+  const [savingCfg, setSavingCfg] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  const load = () => {
-    api.get<CredentialProfileSummary[]>('/credentials').then(setCreds).catch(() => {});
-    api.get<NetwerkConfigDto>('/config').then(setCfg).catch(() => {});
-    api.get<AuditLogEntry[]>('/audit?limit=40').then(setAudit).catch(() => {});
-  };
+  const { canEditConfig, isModuleEnabled } = usePermissions(identity);
+  const { confirmState, requestConfirm } = useConfirm();
+  const toast = useToast();
+
+  const load = useCallback(() => {
+    setLoading(true);
+    Promise.all([
+      api.get<CredentialProfileSummary[]>('/credentials'),
+      api.get<NetwerkConfigDto>('/config'),
+      api.get<AuditLogEntry[]>('/audit?limit=40')
+    ])
+      .then(([credList, configDto, auditList]) => {
+        setCreds(credList);
+        setCfg(configDto);
+        setAudit(auditList);
+        setError(null);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load configuration.');
+      })
+      .finally(() => {
+        setLoading(false);
+      });
+  }, []);
 
   useEffect(() => {
-    if (identity.permissions.canEditConfig) {
+    if (canEditConfig) {
       load();
+    } else {
+      setLoading(false);
     }
-  }, [identity]);
+  }, [canEditConfig, load]);
 
-  if (!identity.permissions.canEditConfig) {
-    return <div class="card p-6 text-rose-400 text-sm">Administrator permissions are required to view configuration.</div>;
+  if (!canEditConfig) {
+    return (
+      <Card tone="danger" class="p-6 text-rose-400 text-sm">
+        Administrator permissions are required to view configuration.
+      </Card>
+    );
   }
 
   const saveCred = async (e: Event) => {
     e.preventDefault();
+    setSavingCred(true);
+    setError(null);
+    setNotice(null);
     try {
       await api.post('/credentials', {
         id: credForm.id || undefined,
@@ -62,10 +108,16 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
         sshPrivateKeyPem: credForm.sshPrivateKeyPem || null
       });
       setCredForm(EMPTY_CRED_FORM);
-      setMsg('Credential profile encrypted and saved to SQLite.');
+      const msg = 'Credential profile encrypted and saved to SQLite.';
+      setNotice(msg);
+      toast.success(msg);
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      const msg = err instanceof Error ? err.message : 'Failed to save credential profile.';
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingCred(false);
     }
   };
 
@@ -82,36 +134,90 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
     });
   };
 
+  const confirmDeleteCred = (c: CredentialProfileSummary) => {
+    requestConfirm({
+      title: 'Delete Credential Profile',
+      message: (
+        <span>
+          Delete credential profile <strong class="text-slate-100">{c.name}</strong> ({c.protocol})? Devices
+          referencing this profile will fail to poll until reassigned.
+        </span>
+      ),
+      confirmLabel: 'Delete Profile',
+      tone: 'danger',
+      onConfirm: async () => {
+        setError(null);
+        setNotice(null);
+        try {
+          await api.del(`/credentials/${encodeURIComponent(c.id)}`);
+          const msg = `Deleted credential profile "${c.name}".`;
+          setNotice(msg);
+          toast.success(msg);
+          if (credForm.id === c.id) {
+            setCredForm(EMPTY_CRED_FORM);
+          }
+          load();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : `Failed to delete "${c.name}".`;
+          setError(msg);
+          toast.error(msg);
+          throw err;
+        }
+      }
+    });
+  };
+
   const saveConfig = async (e: Event) => {
     e.preventDefault();
     if (!cfg) return;
+    setSavingCfg(true);
+    setError(null);
+    setNotice(null);
     try {
       const updated = await api.put<NetwerkConfigDto>('/config', cfg);
       setCfg(updated);
-      setMsg('Bootstrap configuration saved.');
+      const msg = 'Bootstrap configuration saved.';
+      setNotice(msg);
+      toast.success(msg);
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      const msg = err instanceof Error ? err.message : 'Failed to save configuration.';
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingCfg(false);
     }
   };
 
-  const clearAllDevices = async () => {
-    setClearingDevices(true);
-    try {
-      const res = await api.del<{ ok: boolean; devicesRemoved: number; linksRemoved: number }>('/devices');
-      try {
-        window.localStorage.removeItem('netwerk.topology.positions.v1');
-      } catch {
-        // Ignore storage errors
+  const confirmClearAllDevices = () => {
+    requestConfirm({
+      title: 'Clear All Devices & Connections',
+      message:
+        'Remove all managed devices, discovered snapshots/neighbors, and manual topology connections? Credential profiles and settings will be preserved.',
+      confirmLabel: 'Yes, Clear All',
+      tone: 'danger',
+      onConfirm: async () => {
+        setError(null);
+        setNotice(null);
+        try {
+          const res = await api.del<{ ok: boolean; devicesRemoved: number; linksRemoved: number }>('/devices');
+          try {
+            window.localStorage.removeItem(TOPOLOGY_POSITIONS_KEY);
+          } catch {
+            // Ignore storage errors
+          }
+          const msg = `Cleared ${res.devicesRemoved} device(s) and ${res.linksRemoved} manual connection(s).`;
+          setNotice(msg);
+          toast.success(msg);
+          load();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed to clear inventory.';
+          setError(msg);
+          toast.error(msg);
+          throw err;
+        }
       }
-      setConfirmClearDevices(false);
-      setMsg(`Cleared ${res.devicesRemoved} device(s) and ${res.linksRemoved} manual connection(s).`);
-      load();
-    } catch (err) {
-      setMsg((err as Error).message);
-    } finally {
-      setClearingDevices(false);
-    }
+    });
   };
 
   const showSnmpV3 = credForm.protocol === 'snmpv3' || credForm.protocol === 'snmpv3+ssh';
@@ -126,7 +232,7 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
         title="Configuration"
         subtitle="Encrypted credential profiles, polling and alarm thresholds, inventory maintenance, and audit trail."
         actions={
-          identity.modules.discovery ? (
+          isModuleEnabled('discovery') ? (
             <EntityLink href={hrefFor.devices()} class="btn-secondary">
               Subnet Discovery on Devices →
             </EntityLink>
@@ -134,255 +240,464 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
         }
       />
 
-      {msg && <NoticeBanner message={msg} onDismiss={() => setMsg(null)} />}
+      {error && <NoticeBanner message={error} tone="error" onDismiss={() => setError(null)} />}
+      {notice && <NoticeBanner message={notice} tone="success" onDismiss={() => setNotice(null)} />}
 
-      <div class="card p-4 space-y-4">
+      <Card class="space-y-4">
         <div class="flex items-center justify-between">
           <h2 class="font-semibold text-slate-200">Encrypted Credential Profiles (SQLite + DataProtection)</h2>
           {credForm.id && (
-            <button onClick={() => setCredForm(EMPTY_CRED_FORM)} class="btn-secondary text-xs">
+            <Button variant="secondary" size="sm" onClick={() => setCredForm(EMPTY_CRED_FORM)}>
               Cancel Edit
-            </button>
+            </Button>
           )}
         </div>
 
         <form onSubmit={saveCred} class="grid grid-cols-1 md:grid-cols-4 gap-3">
-          <input class="input-field" placeholder="Profile Name" required value={credForm.name} onInput={(e) => setCredForm({ ...credForm, name: (e.target as HTMLInputElement).value })} />
-          <select class="input-field" value={credForm.protocol} onChange={(e) => setCredForm({ ...credForm, protocol: (e.target as HTMLSelectElement).value })}>
-            <option value="snmp+ssh">SNMP v2c + SSH</option>
-            <option value="snmpv3+ssh">SNMP v3 + SSH</option>
-            <option value="opnsense-api">OPNsense REST API (Key + Secret)</option>
-            <option value="proxmox-api">Proxmox VE API (Token ID + Secret)</option>
-            <option value="snmpv2c">SNMP v2c</option>
-            <option value="snmpv3">SNMP v3 (AuthPriv / AuthNoPriv)</option>
-            <option value="ssh">SSH Only</option>
-          </select>
+          <FormField label="Profile Name" required>
+            <Input
+              placeholder="Profile Name"
+              required
+              value={credForm.name}
+              onInput={(e) => setCredForm({ ...credForm, name: (e.target as HTMLInputElement).value })}
+            />
+          </FormField>
+          <FormField label="Protocol">
+            <Select
+              value={credForm.protocol}
+              onChange={(e) => setCredForm({ ...credForm, protocol: (e.target as HTMLSelectElement).value })}
+            >
+              <option value="snmp+ssh">SNMP v2c + SSH</option>
+              <option value="snmpv3+ssh">SNMP v3 + SSH</option>
+              <option value="opnsense-api">OPNsense REST API (Key + Secret)</option>
+              <option value="proxmox-api">Proxmox VE API (Token ID + Secret)</option>
+              <option value="snmpv2c">SNMP v2c</option>
+              <option value="snmpv3">SNMP v3 (AuthPriv / AuthNoPriv)</option>
+              <option value="ssh">SSH Only</option>
+            </Select>
+          </FormField>
 
           {showOpnsenseApi && (
             <>
-              <input class="input-field" placeholder="OPNsense API Key" value={credForm.sshUsername} onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })} />
-              <input class="input-field" type="password" placeholder={credForm.id ? 'OPNsense API Secret (leave blank to keep)' : 'OPNsense API Secret'} value={credForm.sshPassword} onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })} />
+              <FormField label="OPNsense API Key">
+                <Input
+                  placeholder="OPNsense API Key"
+                  value={credForm.sshUsername}
+                  onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
+                />
+              </FormField>
+              <FormField label="OPNsense API Secret">
+                <Input
+                  type="password"
+                  placeholder={credForm.id ? 'Leave blank to keep' : 'OPNsense API Secret'}
+                  value={credForm.sshPassword}
+                  onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
+                />
+              </FormField>
             </>
           )}
 
           {showProxmoxApi && (
             <>
-              <input class="input-field" placeholder="Token ID (e.g. root@pam!netwerk)" value={credForm.sshUsername} onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })} />
-              <input class="input-field" type="password" placeholder={credForm.id ? 'Token Secret (leave blank to keep)' : 'Proxmox API Token Secret'} value={credForm.sshPassword} onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })} />
+              <FormField label="Proxmox Token ID">
+                <Input
+                  placeholder="e.g. root@pam!netwerk"
+                  value={credForm.sshUsername}
+                  onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
+                />
+              </FormField>
+              <FormField label="Proxmox Token Secret">
+                <Input
+                  type="password"
+                  placeholder={credForm.id ? 'Leave blank to keep' : 'Proxmox API Token Secret'}
+                  value={credForm.sshPassword}
+                  onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
+                />
+              </FormField>
             </>
           )}
 
           {showSnmpV2 && (
-            <input class="input-field" type="password" placeholder={credForm.id ? 'SNMP Community (leave blank to keep)' : 'SNMP Community'} value={credForm.snmpCommunity} onInput={(e) => setCredForm({ ...credForm, snmpCommunity: (e.target as HTMLInputElement).value })} />
+            <FormField label="SNMP Community">
+              <Input
+                type="password"
+                placeholder={credForm.id ? 'Leave blank to keep' : 'SNMP Community'}
+                value={credForm.snmpCommunity}
+                onInput={(e) => setCredForm({ ...credForm, snmpCommunity: (e.target as HTMLInputElement).value })}
+              />
+            </FormField>
           )}
 
           {showSnmpV3 && (
             <>
-              <input class="input-field" placeholder="SNMPv3 Username" required value={credForm.snmpUsername} onInput={(e) => setCredForm({ ...credForm, snmpUsername: (e.target as HTMLInputElement).value })} />
-              <select class="input-field" value={credForm.snmpAuthProtocol} onChange={(e) => setCredForm({ ...credForm, snmpAuthProtocol: (e.target as HTMLSelectElement).value })}>
-                <option value="SHA1">Auth: SHA-1</option>
-                <option value="SHA256">Auth: SHA-256</option>
-                <option value="SHA384">Auth: SHA-384</option>
-                <option value="SHA512">Auth: SHA-512</option>
-                <option value="MD5">Auth: MD5</option>
-                <option value="None">Auth: None (noAuthNoPriv)</option>
-              </select>
+              <FormField label="SNMPv3 Username" required>
+                <Input
+                  placeholder="SNMPv3 Username"
+                  required
+                  value={credForm.snmpUsername}
+                  onInput={(e) => setCredForm({ ...credForm, snmpUsername: (e.target as HTMLInputElement).value })}
+                />
+              </FormField>
+              <FormField label="SNMPv3 Auth Protocol">
+                <Select
+                  value={credForm.snmpAuthProtocol}
+                  onChange={(e) =>
+                    setCredForm({ ...credForm, snmpAuthProtocol: (e.target as HTMLSelectElement).value })
+                  }
+                >
+                  <option value="SHA1">Auth: SHA-1</option>
+                  <option value="SHA256">Auth: SHA-256</option>
+                  <option value="SHA384">Auth: SHA-384</option>
+                  <option value="SHA512">Auth: SHA-512</option>
+                  <option value="MD5">Auth: MD5</option>
+                  <option value="None">Auth: None (noAuthNoPriv)</option>
+                </Select>
+              </FormField>
               {credForm.snmpAuthProtocol !== 'None' && (
-                <input class="input-field" type="password" placeholder={credForm.id ? 'Auth Password (leave blank to keep)' : 'SNMPv3 Auth Password'} value={credForm.snmpAuthPassword} onInput={(e) => setCredForm({ ...credForm, snmpAuthPassword: (e.target as HTMLInputElement).value })} />
+                <FormField label="SNMPv3 Auth Password">
+                  <Input
+                    type="password"
+                    placeholder={credForm.id ? 'Leave blank to keep' : 'SNMPv3 Auth Password'}
+                    value={credForm.snmpAuthPassword}
+                    onInput={(e) =>
+                      setCredForm({ ...credForm, snmpAuthPassword: (e.target as HTMLInputElement).value })
+                    }
+                  />
+                </FormField>
               )}
               {credForm.snmpAuthProtocol !== 'None' && (
-                <select class="input-field" value={credForm.snmpPrivProtocol} onChange={(e) => setCredForm({ ...credForm, snmpPrivProtocol: (e.target as HTMLSelectElement).value })}>
-                  <option value="AES128">Privacy: AES-128</option>
-                  <option value="AES192">Privacy: AES-192</option>
-                  <option value="AES256">Privacy: AES-256</option>
-                  <option value="DES">Privacy: DES</option>
-                  <option value="None">Privacy: None (authNoPriv)</option>
-                </select>
+                <FormField label="SNMPv3 Privacy Protocol">
+                  <Select
+                    value={credForm.snmpPrivProtocol}
+                    onChange={(e) =>
+                      setCredForm({ ...credForm, snmpPrivProtocol: (e.target as HTMLSelectElement).value })
+                    }
+                  >
+                    <option value="AES128">Privacy: AES-128</option>
+                    <option value="AES192">Privacy: AES-192</option>
+                    <option value="AES256">Privacy: AES-256</option>
+                    <option value="DES">Privacy: DES</option>
+                    <option value="None">Privacy: None (authNoPriv)</option>
+                  </Select>
+                </FormField>
               )}
               {credForm.snmpAuthProtocol !== 'None' && credForm.snmpPrivProtocol !== 'None' && (
-                <input class="input-field" type="password" placeholder={credForm.id ? 'Priv Password (leave blank to keep)' : 'SNMPv3 Priv Password'} value={credForm.snmpPrivPassword} onInput={(e) => setCredForm({ ...credForm, snmpPrivPassword: (e.target as HTMLInputElement).value })} />
+                <FormField label="SNMPv3 Privacy Password">
+                  <Input
+                    type="password"
+                    placeholder={credForm.id ? 'Leave blank to keep' : 'SNMPv3 Priv Password'}
+                    value={credForm.snmpPrivPassword}
+                    onInput={(e) =>
+                      setCredForm({ ...credForm, snmpPrivPassword: (e.target as HTMLInputElement).value })
+                    }
+                  />
+                </FormField>
               )}
             </>
           )}
 
           {showSsh && (
             <>
-              <input class="input-field" placeholder="SSH Username" value={credForm.sshUsername} onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })} />
-              <input class="input-field" type="password" placeholder={credForm.id ? 'SSH Password (leave blank to keep)' : 'SSH Password'} value={credForm.sshPassword} onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })} />
-              <textarea
-                class="input-field md:col-span-4 font-mono text-xs"
-                rows={2}
-                placeholder={credForm.id ? 'Optional SSH Private Key PEM (leave blank to keep existing)' : 'Optional SSH Private Key PEM (-----BEGIN OPENSSH PRIVATE KEY-----)'}
-                value={credForm.sshPrivateKeyPem}
-                onInput={(e) => setCredForm({ ...credForm, sshPrivateKeyPem: (e.target as HTMLTextAreaElement).value })}
-              />
+              <FormField label="SSH Username">
+                <Input
+                  placeholder="SSH Username"
+                  value={credForm.sshUsername}
+                  onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
+                />
+              </FormField>
+              <FormField label="SSH Password">
+                <Input
+                  type="password"
+                  placeholder={credForm.id ? 'Leave blank to keep' : 'SSH Password'}
+                  value={credForm.sshPassword}
+                  onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
+                />
+              </FormField>
+              <FormField label="SSH Private Key PEM (optional)" class="md:col-span-4">
+                <Textarea
+                  class="font-mono text-xs"
+                  rows={2}
+                  placeholder={
+                    credForm.id
+                      ? 'Leave blank to keep existing'
+                      : 'Optional SSH Private Key PEM (-----BEGIN OPENSSH PRIVATE KEY-----)'
+                  }
+                  value={credForm.sshPrivateKeyPem}
+                  onInput={(e) =>
+                    setCredForm({ ...credForm, sshPrivateKeyPem: (e.target as HTMLTextAreaElement).value })
+                  }
+                />
+              </FormField>
             </>
           )}
 
           <div class="md:col-span-4 flex justify-end">
-            <button type="submit" class="btn-primary">
+            <Button type="submit" variant="primary" loading={savingCred}>
               {credForm.id ? 'Update Credential Profile' : 'Save Credential Profile'}
-            </button>
+            </Button>
           </div>
         </form>
 
-        <div class="divide-y divide-slate-800 text-xs">
-          {creds.map((c) => (
-            <div key={c.id} class="py-2 flex items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-semibold text-slate-100">{c.name}</span>
-                <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{c.protocol}</span>
-                {c.snmpUsername && (
-                  <span class="text-slate-400">
-                    SNMPv3: {c.snmpUsername}
-                    {c.snmpAuthProtocol ? ` (${c.snmpAuthProtocol}${c.snmpPrivProtocol && c.snmpPrivProtocol !== 'None' ? `/${c.snmpPrivProtocol}` : ''})` : ''}
-                  </span>
-                )}
-                {c.sshUsername && <span class="text-slate-400">SSH: {c.sshUsername}</span>}
-                {c.hasSnmpCommunity && <span class="text-emerald-400">SNMP secret</span>}
-                {c.hasSnmpAuthPassword && <span class="text-emerald-400">Auth pwd</span>}
-                {c.hasSnmpPrivPassword && <span class="text-emerald-400">Priv pwd</span>}
-                {c.hasSshPassword && <span class="text-sky-400">SSH pwd</span>}
-                {c.hasSshPrivateKey && <span class="text-amber-400">PEM key</span>}
+        {loading && creds.length === 0 ? (
+          <LoadingState label="Loading credential profiles…" compact />
+        ) : creds.length === 0 ? (
+          <EmptyState
+            icon="config"
+            title="No credential profiles yet"
+            description="Create an encrypted SNMP, SSH, OPNsense, or Proxmox API credential profile above."
+            compact
+          />
+        ) : (
+          <div class="divide-y divide-slate-800 text-xs">
+            {creds.map((c) => (
+              <div key={c.id} class="py-2.5 flex items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold text-slate-100">{c.name}</span>
+                  <Badge variant="neutral" size="xs">
+                    {c.protocol}
+                  </Badge>
+                  {c.snmpUsername && (
+                    <span class="text-slate-400">
+                      SNMPv3: {c.snmpUsername}
+                      {c.snmpAuthProtocol
+                        ? ` (${c.snmpAuthProtocol}${c.snmpPrivProtocol && c.snmpPrivProtocol !== 'None' ? `/${c.snmpPrivProtocol}` : ''})`
+                        : ''}
+                    </span>
+                  )}
+                  {c.sshUsername && <span class="text-slate-400">SSH: {c.sshUsername}</span>}
+                  {c.hasSnmpCommunity && (
+                    <Badge variant="success" size="xs">
+                      SNMP secret
+                    </Badge>
+                  )}
+                  {c.hasSnmpAuthPassword && (
+                    <Badge variant="success" size="xs">
+                      Auth pwd
+                    </Badge>
+                  )}
+                  {c.hasSnmpPrivPassword && (
+                    <Badge variant="success" size="xs">
+                      Priv pwd
+                    </Badge>
+                  )}
+                  {c.hasSshPassword && (
+                    <Badge variant="info" size="xs">
+                      SSH pwd
+                    </Badge>
+                  )}
+                  {c.hasSshPrivateKey && (
+                    <Badge variant="warning" size="xs">
+                      PEM key
+                    </Badge>
+                  )}
+                </div>
+                <div class="flex gap-1.5 shrink-0">
+                  <Button variant="secondary" size="sm" onClick={() => editCred(c)}>
+                    Edit
+                  </Button>
+                  <Button variant="danger" size="sm" onClick={() => confirmDeleteCred(c)}>
+                    Delete
+                  </Button>
+                </div>
               </div>
-              <div class="flex gap-1.5">
-                <button class="btn-secondary text-xs" onClick={() => editCred(c)}>Edit</button>
-                <button class="btn-danger text-xs" onClick={() => api.del(`/credentials/${c.id}`).then(load)}>Delete</button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {cfg && (
-        <form onSubmit={saveConfig} class="card p-4 space-y-4">
-          <h2 class="font-semibold text-slate-200">Polling &amp; Alarm Thresholds</h2>
-          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
-            <label class="space-y-1">
-              <span class="text-slate-400">Poll Interval (s)</span>
-              <input class="input-field" type="number" min="5" value={cfg.polling.defaultPollIntervalSeconds} onInput={(e) => setCfg({ ...cfg, polling: { ...cfg.polling, defaultPollIntervalSeconds: Number((e.target as HTMLInputElement).value) } })} />
-            </label>
-            <label class="space-y-1">
-              <span class="text-slate-400">ICMP Poll (min)</span>
-              <input class="input-field" type="number" min="1" value={cfg.polling.icmpPollIntervalMinutes ?? 30} onInput={(e) => setCfg({ ...cfg, polling: { ...cfg.polling, icmpPollIntervalMinutes: Number((e.target as HTMLInputElement).value) || 30 } })} />
-            </label>
-            <label class="space-y-1">
-              <span class="text-slate-400">Backup Interval (min)</span>
-              <input class="input-field" type="number" min="5" value={cfg.polling.backupIntervalMinutes} onInput={(e) => setCfg({ ...cfg, polling: { ...cfg.polling, backupIntervalMinutes: Number((e.target as HTMLInputElement).value) } })} />
-            </label>
-            <label class="space-y-1">
-              <span class="text-slate-400">Test Scheduler Tick (s)</span>
-              <input class="input-field" type="number" min="5" value={cfg.polling.testSchedulerTickSeconds} onInput={(e) => setCfg({ ...cfg, polling: { ...cfg.polling, testSchedulerTickSeconds: Number((e.target as HTMLInputElement).value) } })} />
-            </label>
-            <label class="space-y-1">
-              <span class="text-slate-400">High CPU Alarm (%)</span>
-              <input class="input-field" type="number" min="10" max="100" value={cfg.polling.highCpuThresholdPercent} onInput={(e) => setCfg({ ...cfg, polling: { ...cfg.polling, highCpuThresholdPercent: Number((e.target as HTMLInputElement).value) } })} />
-            </label>
-            <label class="space-y-1">
-              <span class="text-slate-400">High Temp Alarm (°C)</span>
-              <input class="input-field" type="number" min="20" max="120" value={cfg.polling.highTempThresholdCelsius} onInput={(e) => setCfg({ ...cfg, polling: { ...cfg.polling, highTempThresholdCelsius: Number((e.target as HTMLInputElement).value) } })} />
-            </label>
+            ))}
           </div>
-          <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800 text-xs">
-            <div class="flex flex-wrap items-center gap-4">
-              <label class="flex items-center gap-2 text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={!!cfg.polling.autoCrawlEnabled}
-                  onChange={(e) => setCfg({ ...cfg, polling: { ...cfg.polling, autoCrawlEnabled: (e.target as HTMLInputElement).checked } })}
-                />
-                Enable Scheduled Auto-Crawl of Private Networks (RFC 1918)
-              </label>
-              <label class="flex items-center gap-2 text-slate-400">
-                <span>Interval (min):</span>
-                <input
-                  class="input-field w-20"
+        )}
+      </Card>
+
+      {loading && !cfg ? (
+        <Card>
+          <LoadingState label="Loading polling settings…" compact />
+        </Card>
+      ) : cfg ? (
+        <Card>
+          <form onSubmit={saveConfig} class="space-y-4">
+            <h2 class="font-semibold text-slate-200">Polling &amp; Alarm Thresholds</h2>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+              <FormField label="Poll Interval (s)">
+                <Input
                   type="number"
-                  min="5"
-                  value={cfg.polling.autoCrawlIntervalMinutes ?? 60}
-                  onInput={(e) => setCfg({ ...cfg, polling: { ...cfg.polling, autoCrawlIntervalMinutes: Number((e.target as HTMLInputElement).value) || 60 } })}
+                  min={5}
+                  value={cfg.polling.defaultPollIntervalSeconds}
+                  onInput={(e) =>
+                    setCfg({
+                      ...cfg,
+                      polling: { ...cfg.polling, defaultPollIntervalSeconds: Number((e.target as HTMLInputElement).value) }
+                    })
+                  }
                 />
-              </label>
+              </FormField>
+              <FormField label="ICMP Poll (min)">
+                <Input
+                  type="number"
+                  min={1}
+                  value={cfg.polling.icmpPollIntervalMinutes ?? 30}
+                  onInput={(e) =>
+                    setCfg({
+                      ...cfg,
+                      polling: {
+                        ...cfg.polling,
+                        icmpPollIntervalMinutes: Number((e.target as HTMLInputElement).value) || 30
+                      }
+                    })
+                  }
+                />
+              </FormField>
+              <FormField label="Backup Interval (min)">
+                <Input
+                  type="number"
+                  min={5}
+                  value={cfg.polling.backupIntervalMinutes}
+                  onInput={(e) =>
+                    setCfg({
+                      ...cfg,
+                      polling: { ...cfg.polling, backupIntervalMinutes: Number((e.target as HTMLInputElement).value) }
+                    })
+                  }
+                />
+              </FormField>
+              <FormField label="Test Scheduler Tick (s)">
+                <Input
+                  type="number"
+                  min={5}
+                  value={cfg.polling.testSchedulerTickSeconds}
+                  onInput={(e) =>
+                    setCfg({
+                      ...cfg,
+                      polling: { ...cfg.polling, testSchedulerTickSeconds: Number((e.target as HTMLInputElement).value) }
+                    })
+                  }
+                />
+              </FormField>
+              <FormField label="High CPU Alarm (%)">
+                <Input
+                  type="number"
+                  min={10}
+                  max={100}
+                  value={cfg.polling.highCpuThresholdPercent}
+                  onInput={(e) =>
+                    setCfg({
+                      ...cfg,
+                      polling: { ...cfg.polling, highCpuThresholdPercent: Number((e.target as HTMLInputElement).value) }
+                    })
+                  }
+                />
+              </FormField>
+              <FormField label="High Temp Alarm (°C)">
+                <Input
+                  type="number"
+                  min={20}
+                  max={120}
+                  value={cfg.polling.highTempThresholdCelsius}
+                  onInput={(e) =>
+                    setCfg({
+                      ...cfg,
+                      polling: { ...cfg.polling, highTempThresholdCelsius: Number((e.target as HTMLInputElement).value) }
+                    })
+                  }
+                />
+              </FormField>
             </div>
-            <button type="submit" class="btn-primary text-xs">Save Settings</button>
-          </div>
-        </form>
-      )}
+            <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800 text-xs">
+              <div class="flex flex-wrap items-center gap-4">
+                <label class="flex items-center gap-2 text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={!!cfg.polling.autoCrawlEnabled}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        polling: { ...cfg.polling, autoCrawlEnabled: (e.target as HTMLInputElement).checked }
+                      })
+                    }
+                  />
+                  Enable Scheduled Auto-Crawl of Private Networks (RFC 1918)
+                </label>
+                <label class="flex items-center gap-2 text-slate-400">
+                  <span>Interval (min):</span>
+                  <Input
+                    autoWidth
+                    class="w-20"
+                    type="number"
+                    min={5}
+                    value={cfg.polling.autoCrawlIntervalMinutes ?? 60}
+                    onInput={(e) =>
+                      setCfg({
+                        ...cfg,
+                        polling: {
+                          ...cfg.polling,
+                          autoCrawlIntervalMinutes: Number((e.target as HTMLInputElement).value) || 60
+                        }
+                      })
+                    }
+                  />
+                </label>
+              </div>
+              <Button type="submit" variant="primary" size="sm" loading={savingCfg}>
+                Save Settings
+              </Button>
+            </div>
+          </form>
+        </Card>
+      ) : null}
 
-      <div class="card p-4 border-rose-500/30 space-y-3">
+      <Card tone="danger" class="space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="font-semibold text-rose-300">Inventory Reset</h2>
             <p class="text-xs text-slate-400 mt-0.5">
-              Remove all managed devices, discovered snapshots/neighbors, and manual topology connections. Credential profiles and settings are kept.
+              Remove all managed devices, discovered snapshots/neighbors, and manual topology connections. Credential
+              profiles and settings are kept.
             </p>
           </div>
-          {!confirmClearDevices ? (
-            <button
-              type="button"
-              class="btn-danger text-xs shrink-0"
-              onClick={() => setConfirmClearDevices(true)}
-            >
-              Clear All Devices &amp; Connections
-            </button>
-          ) : (
-            <div class="flex items-center gap-2 shrink-0">
-              <span class="text-xs text-rose-300 font-medium">Are you sure?</span>
-              <button
-                type="button"
-                disabled={clearingDevices}
-                class="btn-danger text-xs"
-                onClick={clearAllDevices}
-              >
-                {clearingDevices ? 'Clearing…' : 'Yes, Clear All'}
-              </button>
-              <button
-                type="button"
-                disabled={clearingDevices}
-                class="btn-secondary text-xs"
-                onClick={() => setConfirmClearDevices(false)}
-              >
-                Cancel
-              </button>
-            </div>
-          )}
+          <Button variant="danger" size="sm" class="shrink-0" onClick={confirmClearAllDevices}>
+            Clear All Devices &amp; Connections
+          </Button>
         </div>
-      </div>
+      </Card>
 
-      <div class="card p-4 space-y-3">
+      <Card class="space-y-3">
         <div class="flex items-center justify-between">
           <h2 class="font-semibold text-slate-200">Recent Audit Trail</h2>
-          <button onClick={load} class="btn-secondary text-xs">Refresh</button>
+          <Button variant="secondary" size="sm" onClick={load} loading={loading && audit.length > 0}>
+            Refresh
+          </Button>
         </div>
-        <div class="overflow-x-auto max-h-72">
-          <table class="w-full text-xs text-left">
-            <thead class="text-slate-400 uppercase border-b border-slate-800">
-              <tr>
-                <th class="py-2 pr-3">Time</th>
-                <th class="py-2 pr-3">Actor</th>
-                <th class="py-2 pr-3">Action</th>
-                <th class="py-2 pr-3">Target</th>
-                <th class="py-2">Details</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-800/70">
-              {audit.length === 0 ? (
-                <tr><td colSpan={5} class="py-4 text-center text-slate-500">No audit entries recorded yet.</td></tr>
-              ) : (
-                audit.map((a) => (
-                  <tr key={a.id}>
-                    <td class="py-1.5 pr-3 text-slate-500 whitespace-nowrap">{new Date(a.timestamp).toLocaleString()}</td>
-                    <td class="py-1.5 pr-3 text-slate-200 font-medium">{a.actor}</td>
-                    <td class="py-1.5 pr-3 font-mono text-sky-300">{a.action}</td>
-                    <td class="py-1.5 pr-3 text-slate-300">{a.target}</td>
-                    <td class={`py-1.5 ${a.success ? 'text-slate-400' : 'text-rose-400'}`}>{a.details}</td>
+        {loading && audit.length === 0 ? (
+          <LoadingState label="Loading audit trail…" compact />
+        ) : audit.length === 0 ? (
+          <EmptyState icon="logs" title="No audit entries recorded yet" compact />
+        ) : (
+          <div class="overflow-x-auto max-h-72 rounded-lg border border-slate-800/80">
+            <table class="w-full text-xs text-left">
+              <thead class="table-head">
+                <tr>
+                  <th class="px-3 py-2">Time</th>
+                  <th class="px-3 py-2">Actor</th>
+                  <th class="px-3 py-2">Action</th>
+                  <th class="px-3 py-2">Target</th>
+                  <th class="px-3 py-2">Details</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-800/70">
+                {audit.map((a) => (
+                  <tr key={a.id} class="hover:bg-slate-800/40 transition-colors">
+                    <td class="px-3 py-1.5 text-slate-500 whitespace-nowrap">
+                      {new Date(a.timestamp).toLocaleString()}
+                    </td>
+                    <td class="px-3 py-1.5 text-slate-200 font-medium">{a.actor}</td>
+                    <td class="px-3 py-1.5 font-mono text-sky-300">{a.action}</td>
+                    <td class="px-3 py-1.5 text-slate-300">{a.target}</td>
+                    <td class={`px-3 py-1.5 ${a.success ? 'text-slate-400' : 'text-rose-400'}`}>{a.details}</td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <ConfirmDialog {...confirmState} />
     </div>
   );
 }

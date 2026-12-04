@@ -51,6 +51,7 @@ public sealed class ModulesConfig
 public sealed class PollingConfig
 {
     public int DefaultPollIntervalSeconds { get; set; } = 30;
+    public int MaxConcurrency { get; set; } = 32;
     public int IcmpPollIntervalMinutes { get; set; } = 30;
     public int BackupIntervalMinutes { get; set; } = 1440;
     public int TestSchedulerTickSeconds { get; set; } = 10;

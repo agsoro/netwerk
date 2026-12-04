@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Netwerk.Core;
 using Netwerk.Storage;
@@ -115,6 +116,11 @@ public sealed partial class ApiController
     [HttpPost("devices/{id}/backups")]
     public async Task<IActionResult> TriggerBackup(string id, CancellationToken ct)
     {
+        if (!_auth.IsModuleEnabled("backups"))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { error = "Module 'backups' is disabled." });
+        }
+
         var idt = CurrentIdentity;
         if (!idt.Permissions.GetValueOrDefault("canBackupConfig"))
         {
@@ -166,11 +172,14 @@ public sealed partial class ApiController
     }
 
     [HttpGet("telemetry")]
-    public ActionResult<IReadOnlyList<TelemetryPointDto>> GetTelemetry(
+    public async Task<ActionResult<IReadOnlyList<TelemetryPointDto>>> GetTelemetry(
         [FromQuery] string? deviceId = null,
         [FromQuery] string? measurement = null,
-        [FromQuery] int limit = 200) =>
-        Ok(_data.Telemetry.GetRecentPoints(deviceId, measurement, limit));
+        [FromQuery] string? field = null,
+        [FromQuery] string? tag = null,
+        [FromQuery] int limit = 200,
+        CancellationToken ct = default) =>
+        Ok(await _data.Telemetry.QueryRecentAsync(deviceId, measurement, field, tag, limit, ct));
 
     public sealed record AdHocTestRequest(string TestType, string Target, string? Source = "host", int? Port = null, int? Count = 3, int? TimeoutMs = 3000);
 }

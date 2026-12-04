@@ -1,11 +1,22 @@
 import { render } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useState } from 'preact/hooks';
 import { api } from './api';
 import { EntityModalHost } from './components/EntityModals';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
+import {
+  Button,
+  EmptyState,
+  LoadingState,
+  NavIcon,
+  StatusDot,
+  ToastProvider,
+  type NavIconName
+} from './components/ui';
+import { usePermissions, useSseReload } from './hooks';
 import { getLocale, setLocale, t, type Locale } from './i18n';
 import { hrefFor, navigateTo, parseRoute, subscribeRoute, type ParsedRoute } from './router';
-import { sseClient } from './sse';
-import { UserIdentitySchema, type AlarmRecord, type UserIdentity } from './types';
+import { sseClient, type SseStatus } from './sse';
+import { UserIdentitySchema, type HeartbeatDto, type UserIdentity } from './types';
 import { HomePage } from './pages/home';
 import { LocationsPage } from './pages/locations';
 import { DevicesPage } from './pages/devices';
@@ -30,7 +41,7 @@ interface NavItem {
   section: 'overview' | 'inventory' | 'operations' | 'system';
   moduleKey?: keyof UserIdentity['modules'];
   adminOnly?: boolean;
-  icon: string;
+  icon: NavIconName;
 }
 
 const NAV_SECTIONS: { id: NavItem['section']; labelKey: string }[] = [
@@ -41,71 +52,130 @@ const NAV_SECTIONS: { id: NavItem['section']; labelKey: string }[] = [
 ];
 
 const NAV_ITEMS: NavItem[] = [
-  { slug: '', labelKey: 'nav.home', section: 'overview', icon: '◈' },
-  { slug: 'dashboards', labelKey: 'nav.dashboards', section: 'overview', moduleKey: 'dashboards', icon: '⊞' },
-  { slug: 'locations', labelKey: 'nav.locations', section: 'inventory', moduleKey: 'devices', icon: '◎' },
-  { slug: 'devices', labelKey: 'nav.devices', section: 'inventory', moduleKey: 'devices', icon: '⛃' },
-  { slug: 'interfaces', labelKey: 'nav.interfaces', section: 'inventory', moduleKey: 'devices', icon: '☍' },
-  { slug: 'vlans', labelKey: 'nav.vlans', section: 'inventory', moduleKey: 'vlans', icon: '⌗' },
-  { slug: 'networks', labelKey: 'nav.networks', section: 'inventory', moduleKey: 'vlans', icon: '◫' },
-  { slug: 'topology', labelKey: 'nav.topology', section: 'inventory', moduleKey: 'topology', icon: '❖' },
-  { slug: 'firmware', labelKey: 'nav.firmware', section: 'operations', moduleKey: 'devices', icon: '⇧' },
-  { slug: 'backups', labelKey: 'nav.backups', section: 'operations', moduleKey: 'backups', icon: '⛁' },
-  { slug: 'tests', labelKey: 'nav.tests', section: 'operations', moduleKey: 'tests', icon: '⚡' },
-  { slug: 'alarms', labelKey: 'nav.alarms', section: 'operations', moduleKey: 'alarms', icon: '⚠' },
-  { slug: 'logs', labelKey: 'nav.logs', section: 'system', moduleKey: 'logs', icon: '≡' },
-  { slug: 'heartbeat', labelKey: 'nav.heartbeat', section: 'system', moduleKey: 'heartbeat', icon: '♥' },
-  { slug: 'config', labelKey: 'nav.config', section: 'system', adminOnly: true, icon: '⚙' }
+  { slug: '', labelKey: 'nav.home', section: 'overview', icon: 'home' },
+  { slug: 'dashboards', labelKey: 'nav.dashboards', section: 'overview', moduleKey: 'dashboards', icon: 'dashboards' },
+  { slug: 'locations', labelKey: 'nav.locations', section: 'inventory', moduleKey: 'devices', icon: 'locations' },
+  { slug: 'devices', labelKey: 'nav.devices', section: 'inventory', moduleKey: 'devices', icon: 'devices' },
+  { slug: 'interfaces', labelKey: 'nav.interfaces', section: 'inventory', moduleKey: 'devices', icon: 'interfaces' },
+  { slug: 'vlans', labelKey: 'nav.vlans', section: 'inventory', moduleKey: 'vlans', icon: 'vlans' },
+  { slug: 'networks', labelKey: 'nav.networks', section: 'inventory', moduleKey: 'vlans', icon: 'networks' },
+  { slug: 'topology', labelKey: 'nav.topology', section: 'inventory', moduleKey: 'topology', icon: 'topology' },
+  { slug: 'firmware', labelKey: 'nav.firmware', section: 'operations', moduleKey: 'devices', icon: 'firmware' },
+  { slug: 'backups', labelKey: 'nav.backups', section: 'operations', moduleKey: 'backups', icon: 'backups' },
+  { slug: 'tests', labelKey: 'nav.tests', section: 'operations', moduleKey: 'tests', icon: 'tests' },
+  { slug: 'alarms', labelKey: 'nav.alarms', section: 'operations', moduleKey: 'alarms', icon: 'alarms' },
+  { slug: 'logs', labelKey: 'nav.logs', section: 'system', moduleKey: 'logs', icon: 'logs' },
+  { slug: 'heartbeat', labelKey: 'nav.heartbeat', section: 'system', moduleKey: 'heartbeat', icon: 'heartbeat' },
+  { slug: 'config', labelKey: 'nav.config', section: 'system', adminOnly: true, icon: 'config' }
 ];
+
+const FALLBACK_IDENTITY: UserIdentity = {
+  user: '',
+  name: '',
+  email: '',
+  groups: [],
+  permissions: {
+    canView: false,
+    canManageInventory: false,
+    canEditConfig: false,
+    canRunTests: false,
+    canBackupConfig: false,
+    canAckAlarm: false,
+    canEditDashboard: false,
+    canWriteDevice: false,
+    canUseTerminal: false
+  },
+  modules: {
+    devices: true,
+    vlans: true,
+    tests: true,
+    topology: true,
+    backups: true,
+    dashboards: true,
+    alarms: true,
+    logs: true,
+    heartbeat: true,
+    discovery: true,
+    terminal: false
+  }
+};
 
 function readCurrentRoute(): ParsedRoute {
   return parseRoute(window.location.pathname, window.location.search);
 }
 
-function App() {
+function AppShell() {
   const [parsedRoute, setParsedRoute] = useState<ParsedRoute>(readCurrentRoute());
   const route = parsedRoute.page;
   const [identity, setIdentity] = useState<UserIdentity | null>(null);
+  const [identityError, setIdentityError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [locale, setLang] = useState<Locale>(getLocale());
   const [userPopover, setUserPopover] = useState(false);
   const [activeAlarms, setActiveAlarms] = useState<number>(0);
+  const [sseStatus, setSseStatus] = useState<SseStatus>('connecting');
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  const perms = usePermissions(identity ?? FALLBACK_IDENTITY);
+  const canView = Boolean(identity && perms.canView);
+
+  const loadIdentity = useCallback(() => {
+    setIdentityError(null);
+    api
+      .get<unknown>('/user/identity')
+      .then((raw) => {
+        setIdentity(UserIdentitySchema.parse(raw));
+        setIdentityError(null);
+      })
+      .catch((err) => {
+        setIdentity(null);
+        setIdentityError(err instanceof Error ? err.message : 'Unable to reach Netwerk API to verify user identity.');
+      });
+  }, []);
+
+  const refreshHeartbeat = useCallback(() => {
+    api
+      .get<HeartbeatDto>('/heartbeat')
+      .then((hb) => setActiveAlarms(hb.activeAlarms ?? 0))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const onRoute = () => setParsedRoute(readCurrentRoute());
     const unsub = subscribeRoute(onRoute);
-    api
-      .get<unknown>('/user/identity')
-      .then((raw) => setIdentity(UserIdentitySchema.parse(raw)))
-      .catch(() =>
-        setIdentity(
-          UserIdentitySchema.parse({
-            user: 'local',
-            name: 'Local Operator',
-            email: '',
-            groups: ['admins'],
-            permissions: { canView: true, canEditConfig: true, canManageInventory: true, canRunTests: true, canBackupConfig: true, canAckAlarm: true, canEditDashboard: true },
-            modules: {}
-          })
-        )
-      );
+    loadIdentity();
     return unsub;
+  }, [loadIdentity]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   useEffect(() => {
-    if (!identity?.permissions.canView || !identity.modules.alarms) return;
-    const refreshAlarmCount = () => {
-      api
-        .get<AlarmRecord[]>('/alarms?includeCleared=false&limit=200')
-        .then((list) => setActiveAlarms(list.length))
-        .catch(() => {});
-    };
-    refreshAlarmCount();
-    return sseClient.subscribe((ev) => {
-      if (ev.startsWith('alarm')) refreshAlarmCount();
-    });
-  }, [identity]);
+    if (!canView) return;
+    const unsubStatus = sseClient.subscribeStatus(setSseStatus);
+    refreshHeartbeat();
+    return unsubStatus;
+  }, [canView, refreshHeartbeat]);
+
+  useSseReload(['heartbeat', 'alarm', 'alarm_acked', 'alarm_cleared'], refreshHeartbeat, {
+    debounceMs: 1000,
+    enabled: canView,
+    onPatch: (ev, payload) => {
+      if (ev === 'heartbeat' && payload && typeof (payload as HeartbeatDto).activeAlarms === 'number') {
+        setActiveAlarms((payload as HeartbeatDto).activeAlarms);
+        return true;
+      }
+    }
+  });
 
   const navigate = (slug: string) => {
     navigateTo(hrefFor.page(slug));
@@ -120,16 +190,38 @@ function App() {
 
   const visibleNav = NAV_ITEMS.filter((item) => {
     if (!identity) return true;
-    if (item.adminOnly && !identity.permissions.canEditConfig) return false;
-    if (item.moduleKey && !identity.modules[item.moduleKey]) return false;
+    if (item.adminOnly && !perms.canEditConfig) return false;
+    if (item.moduleKey && !perms.isModuleEnabled(item.moduleKey)) return false;
     return true;
   });
 
+  const sseTitle =
+    sseStatus === 'connected'
+      ? 'Live updates connected (SSE)'
+      : sseStatus === 'connecting'
+        ? 'Connecting to live stream…'
+        : 'Live stream reconnecting…';
+
   const renderPage = () => {
-    if (!identity) {
-      return <div class="p-8 text-slate-400">{t('common.loading')}</div>;
+    if (identityError) {
+      return (
+        <div class="card p-8 max-w-lg mx-auto mt-12 text-center space-y-4 border-rose-500/30">
+          <h2 class="text-lg font-semibold text-rose-400">Authentication / API Unavailable</h2>
+          <p class="text-xs text-slate-300">
+            Could not verify your session identity ({identityError}). Check that the Netwerk server is running and you are authenticated.
+          </p>
+          <div>
+            <Button variant="primary" onClick={loadIdentity}>
+              Retry Connection
+            </Button>
+          </div>
+        </div>
+      );
     }
-    if (!identity.permissions.canView) {
+    if (!identity) {
+      return <LoadingState label={t('common.loading')} />;
+    }
+    if (!perms.canView) {
       return (
         <div class="card p-8 max-w-lg mx-auto mt-12 text-center space-y-2 border-rose-500/30">
           <h2 class="text-lg font-semibold text-rose-400">Access Denied</h2>
@@ -139,6 +231,46 @@ function App() {
         </div>
       );
     }
+
+    const activeNav = NAV_ITEMS.find((i) => i.slug === route);
+    const moduleDisabled =
+      !perms.isModuleEnabled(route) ||
+      Boolean(activeNav?.moduleKey && !perms.isModuleEnabled(activeNav.moduleKey));
+
+    if (moduleDisabled) {
+      return (
+        <div class="card max-w-lg mx-auto mt-12">
+          <EmptyState
+            icon="alert"
+            title="Module disabled"
+            description="This module is currently disabled in your Netwerk configuration."
+            action={
+              <Button variant="primary" onClick={() => navigate('')}>
+                Return to Overview
+              </Button>
+            }
+          />
+        </div>
+      );
+    }
+
+    if (activeNav?.adminOnly && !perms.canEditConfig) {
+      return (
+        <div class="card max-w-lg mx-auto mt-12">
+          <EmptyState
+            icon="alert"
+            title="Access Denied"
+            description="Administrator permissions are required to access configuration settings."
+            action={
+              <Button variant="secondary" onClick={() => navigate('')}>
+                Return to Overview
+              </Button>
+            }
+          />
+        </div>
+      );
+    }
+
     switch (route) {
       case 'locations':
         return <LocationsPage site={parsedRoute.site} identity={identity} />;
@@ -169,7 +301,7 @@ function App() {
       case 'config':
         return <ConfigPage identity={identity} />;
       default:
-        return <HomePage onNavigate={navigate} />;
+        return <HomePage onNavigate={navigate} identity={identity} />;
     }
   };
 
@@ -191,6 +323,7 @@ function App() {
       >
         <div class="h-14 flex items-center justify-between px-4 border-b border-slate-800">
           <button
+            type="button"
             onClick={() => navigate('')}
             class="flex items-center gap-2 font-bold tracking-tight text-sky-400 text-lg"
           >
@@ -200,11 +333,13 @@ function App() {
             {!collapsed && <span>Netwerk</span>}
           </button>
           <button
+            type="button"
             onClick={() => setCollapsed(!collapsed)}
-            class="hidden lg:inline-flex text-slate-400 hover:text-slate-200 text-xs px-1.5 py-1 rounded hover:bg-slate-800"
+            class="hidden lg:inline-flex items-center justify-center text-slate-400 hover:text-slate-200 p-1 rounded hover:bg-slate-800"
             title="Toggle sidebar"
+            aria-label="Toggle sidebar"
           >
-            {collapsed ? '»' : '«'}
+            <NavIcon name={collapsed ? 'chevronRight' : 'chevronLeft'} size={14} />
           </button>
         </div>
 
@@ -224,7 +359,7 @@ function App() {
                   return (
                     <a
                       key={item.slug || 'home'}
-                      href={item.slug ? `/ntwk/${item.slug}` : '/ntwk/'}
+                      href={hrefFor.page(item.slug)}
                       title={collapsed ? t(item.labelKey) : undefined}
                       onClick={(e) => {
                         e.preventDefault();
@@ -236,10 +371,10 @@ function App() {
                           : 'text-slate-300 hover:bg-slate-800 hover:text-white border border-transparent'
                       }`}
                     >
-                      <span class="text-base w-5 text-center shrink-0">{item.icon}</span>
+                      <NavIcon name={item.icon} size={16} class={active ? 'text-sky-300' : 'text-slate-400'} />
                       {!collapsed && <span class="truncate flex-1">{t(item.labelKey)}</span>}
                       {item.slug === 'alarms' && activeAlarms > 0 && (
-                        <span class="px-1.5 py-0.5 rounded-full bg-rose-500/25 text-rose-300 text-[10px] font-bold">
+                        <span class="px-1.5 py-0.5 rounded-full bg-rose-500/25 text-rose-300 text-[10px] font-bold tabular">
                           {activeAlarms}
                         </span>
                       )}
@@ -253,7 +388,11 @@ function App() {
 
         <div class="p-3 border-t border-slate-800 text-xs text-slate-500 flex items-center justify-between">
           {!collapsed && <span>v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0'}</span>}
-          <button onClick={toggleLocale} class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700">
+          <button
+            type="button"
+            onClick={toggleLocale}
+            class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700"
+          >
             {locale.toUpperCase()}
           </button>
         </div>
@@ -261,47 +400,87 @@ function App() {
 
       {/* Main Content */}
       <div class="flex-1 flex flex-col min-w-0">
-        <header class="h-14 bg-slate-900/80 backdrop-blur border-b border-slate-800 flex items-center justify-between px-4 sticky top-0 z-20">
-          <div class="flex items-center gap-3">
+        <header class="h-14 bg-slate-900/80 backdrop-blur border-b border-slate-800 flex items-center justify-between gap-3 px-4 sticky top-0 z-20">
+          <div class="flex items-center gap-3 min-w-0">
             <button
+              type="button"
               onClick={() => setSidebarOpen(true)}
               class="lg:hidden p-2 rounded-lg bg-slate-800 text-slate-200"
               aria-label="Open menu"
             >
-              ☰
+              <NavIcon name="menu" size={18} />
             </button>
-            <h1 class="text-sm font-semibold text-slate-200 capitalize">
+            <h1 class="text-sm font-semibold text-slate-200 capitalize truncate">
               {t(NAV_ITEMS.find((i) => i.slug === route)?.labelKey ?? 'nav.home')}
             </h1>
           </div>
 
-          <div class="relative">
-            <button
-              onClick={() => setUserPopover(!userPopover)}
-              class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700"
-            >
-              <span class="w-2 h-2 rounded-full bg-emerald-400" />
-              <span>{identity?.name ?? '...'}</span>
-            </button>
-            {userPopover && identity && (
-              <>
-                <div class="fixed inset-0 z-40" onClick={() => setUserPopover(false)} />
-                <div class="absolute right-0 mt-2 w-60 card p-3 z-50 text-xs space-y-1.5">
-                  <div class="font-semibold text-slate-100">{identity.name}</div>
-                  <div class="text-slate-400">{identity.user}</div>
-                  <div class="text-slate-400">
-                    Groups: {identity.groups.length > 0 ? identity.groups.join(', ') : 'local'}
-                  </div>
-                </div>
-              </>
+          <div class="flex items-center gap-2.5">
+            {canView && (
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700/90 text-xs text-slate-300 border border-slate-700 transition"
+                title="Global Fleet Search (Ctrl+K)"
+              >
+                <NavIcon name="search" size={14} class="text-slate-400" />
+                <span class="hidden sm:inline text-slate-400">Search fleet…</span>
+                <kbd class="hidden md:inline-block px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-900 border border-slate-700 text-slate-400">
+                  Ctrl+K
+                </kbd>
+              </button>
             )}
+
+            {canView && (
+              <div
+                class="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] text-slate-400"
+                title={sseTitle}
+              >
+                <StatusDot status={sseStatus} size="sm" />
+                <span class="hidden md:inline">
+                  {sseStatus === 'connected' ? 'Live' : sseStatus === 'connecting' ? 'Connecting' : 'Reconnecting'}
+                </span>
+              </div>
+            )}
+
+            <div class="relative">
+              <button
+                type="button"
+                onClick={() => setUserPopover(!userPopover)}
+                class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700"
+              >
+                <StatusDot online={Boolean(identity)} size="sm" />
+                <span>{identity?.name ?? (identityError ? 'Offline' : '…')}</span>
+              </button>
+              {userPopover && identity && (
+                <>
+                  <div class="fixed inset-0 z-40" onClick={() => setUserPopover(false)} />
+                  <div class="absolute right-0 mt-2 w-60 card p-3 z-50 text-xs space-y-1.5">
+                    <div class="font-semibold text-slate-100">{identity.name}</div>
+                    <div class="text-slate-400">{identity.user}</div>
+                    <div class="text-slate-400">
+                      Groups: {identity.groups.length > 0 ? identity.groups.join(', ') : 'local'}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </header>
 
         <main class="flex-1 p-4 lg:p-6 overflow-x-hidden">{renderPage()}</main>
       </div>
-      {identity && <EntityModalHost modal={parsedRoute.modal} identity={identity} />}
+      {canView && identity && <EntityModalHost modal={parsedRoute.modal} identity={identity} />}
+      {canView && <GlobalSearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />}
     </div>
+  );
+}
+
+function App() {
+  return (
+    <ToastProvider>
+      <AppShell />
+    </ToastProvider>
   );
 }
 

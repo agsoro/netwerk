@@ -38,9 +38,12 @@ public interface IVendorCliProfile
 
 public sealed partial class MikroTikRouterOsCliProfile : IVendorCliProfile
 {
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _vlanIdByInterfaceName = new(StringComparer.OrdinalIgnoreCase);
+
     public string ProfileName => "mikrotik-routeros";
     public string IdentityCommand => "/system/identity/print";
     public string SystemInfoCommand => "/system/resource/print";
+    public string InterfacesCommand => "/interface/print terse";
     public string BridgeVlanCommand => "/interface/bridge/vlan/print terse";
     public string BridgePortCommand => "/interface/bridge/port/print terse";
     public string VlanInterfaceCommand => "/interface/vlan/print terse";
@@ -50,6 +53,149 @@ public sealed partial class MikroTikRouterOsCliProfile : IVendorCliProfile
     public string IpAddressCommand => "/ip/address/print terse";
     public string ExportConfigCommand => "/export terse";
     public string FirmwareUpdateCommand => "/system/package/update/print; /system/routerboard/print";
+
+    public List<DeviceInterface> ParseInterfaces(string output)
+    {
+        var list = new List<DeviceInterface>();
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return list;
+        }
+
+        var seq = 1;
+        foreach (var rawLine in output.Replace("\r\n", "\n").Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith("Flags:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var kv = ParseTerseKeyValues(line);
+            if (!kv.TryGetValue("name", out var name) || string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            var flags = string.Empty;
+            var flagMatch = TerseFlagsRegex().Match(line);
+            if (flagMatch.Success)
+            {
+                flags = flagMatch.Groups["flags"].Value;
+            }
+
+            var isDisabled = flags.Contains('X') ||
+                             (kv.TryGetValue("disabled", out var disRaw) &&
+                              (disRaw.Equals("yes", StringComparison.OrdinalIgnoreCase) || disRaw.Equals("true", StringComparison.OrdinalIgnoreCase)));
+            var isRunning = flags.Contains('R') ||
+                            (kv.TryGetValue("running", out var runRaw) &&
+                             (runRaw.Equals("yes", StringComparison.OrdinalIgnoreCase) || runRaw.Equals("true", StringComparison.OrdinalIgnoreCase)));
+
+            var type = kv.GetValueOrDefault("type") ?? string.Empty;
+            var comment = kv.GetValueOrDefault("comment");
+
+            var iface = new DeviceInterface
+            {
+                IfIndex = seq++,
+                Name = name.Trim(),
+                Description = !string.IsNullOrWhiteSpace(comment) ? comment.Trim() : (string.IsNullOrWhiteSpace(type) ? null : type.Trim()),
+                AdminStatus = isDisabled ? "down" : "up",
+                OperStatus = isDisabled ? "down" : (isRunning ? "up" : "down"),
+                MacAddress = NormalizeMac(kv.GetValueOrDefault("mac-address")),
+                MediaType = ClassifyMikroTikMediaType(name, type)
+            };
+
+            if (TryParseCounter(kv.GetValueOrDefault("rx-byte"), out var rxBytes))
+            {
+                iface.InOctets = rxBytes;
+            }
+
+            if (TryParseCounter(kv.GetValueOrDefault("tx-byte"), out var txBytes))
+            {
+                iface.OutOctets = txBytes;
+            }
+
+            if (TryParseCounter(kv.GetValueOrDefault("rx-error"), out var rxErr))
+            {
+                iface.InErrors = rxErr;
+            }
+
+            if (TryParseCounter(kv.GetValueOrDefault("tx-error"), out var txErr))
+            {
+                iface.OutErrors = txErr;
+            }
+
+            if (TryParseCounter(kv.GetValueOrDefault("rx-drop"), out var rxDrop))
+            {
+                iface.InDiscards = rxDrop;
+            }
+
+            if (TryParseCounter(kv.GetValueOrDefault("tx-drop"), out var txDrop))
+            {
+                iface.OutDiscards = txDrop;
+            }
+
+            list.Add(iface);
+        }
+
+        return list;
+    }
+
+    private static bool TryParseCounter(string? raw, out long value)
+    {
+        value = 0;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var cleaned = raw.Replace(" ", string.Empty, StringComparison.Ordinal).Replace(",", string.Empty, StringComparison.Ordinal);
+        return long.TryParse(cleaned, NumberStyles.Integer, CultureInfo.InvariantCulture, out value) && value >= 0;
+    }
+
+    private static string ClassifyMikroTikMediaType(string name, string type)
+    {
+        var n = name.Trim().ToLowerInvariant();
+        var t = type.Trim().ToLowerInvariant();
+
+        if (n.Contains("sfp", StringComparison.Ordinal) ||
+            n.Contains("qsfp", StringComparison.Ordinal) ||
+            n.Contains("fiber", StringComparison.Ordinal) ||
+            n.Contains("optical", StringComparison.Ordinal))
+        {
+            return "fiber";
+        }
+
+        if (t is "wlan" or "wifi" or "cap" or "wireless" ||
+            n.Contains("wlan", StringComparison.Ordinal) ||
+            n.Contains("wifi", StringComparison.Ordinal))
+        {
+            return "wireless";
+        }
+
+        if (t is "bond" ||
+            n.StartsWith("bond", StringComparison.Ordinal) ||
+            n.StartsWith("lag", StringComparison.Ordinal) ||
+            n.StartsWith("po", StringComparison.Ordinal) ||
+            n.StartsWith("ae", StringComparison.Ordinal))
+        {
+            return "lag";
+        }
+
+        if (t is "vlan" or "bridge" or "wg" or "wireguard" or "gre-tunnel" or "eoip-tunnel" or "ovpn-in" or "ovpn-out" or "l2tp-in" or "l2tp-out" or "pppoe-out" or "vrrp" or "vxlan" or "veth" or "loopback" ||
+            n.StartsWith("vlan", StringComparison.Ordinal) ||
+            n.StartsWith("bridge", StringComparison.Ordinal) ||
+            n.StartsWith("br", StringComparison.Ordinal) ||
+            n.StartsWith("lo", StringComparison.Ordinal) ||
+            n.StartsWith("veth", StringComparison.Ordinal) ||
+            n.StartsWith("wg", StringComparison.Ordinal) ||
+            n.StartsWith("tap", StringComparison.Ordinal))
+        {
+            return "virtual";
+        }
+
+        return "copper";
+    }
 
     public void ParseFirmwareUpdate(string output, DevicePollResult target)
     {
@@ -408,6 +554,7 @@ public sealed partial class MikroTikRouterOsCliProfile : IVendorCliProfile
             return names;
         }
 
+        _vlanIdByInterfaceName.Clear();
         foreach (var line in vlanInterfaceOutput.Replace("\r\n", "\n").Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var kv = ParseTerseKeyValues(line);
@@ -418,6 +565,11 @@ public sealed partial class MikroTikRouterOsCliProfile : IVendorCliProfile
 
             var comment = kv.GetValueOrDefault("comment");
             var name = kv.GetValueOrDefault("name");
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                _vlanIdByInterfaceName[name.Trim()] = vid;
+            }
+
             var best = !string.IsNullOrWhiteSpace(comment) ? comment.Trim() : name?.Trim();
             if (!string.IsNullOrWhiteSpace(best) && !names.ContainsKey(vid))
             {
@@ -560,13 +712,17 @@ public sealed partial class MikroTikRouterOsCliProfile : IVendorCliProfile
 
             if (TryParseIpv4Cidr(rawAddr, out var ip, out var prefix, out var cidr))
             {
+                var vlanId = !string.IsNullOrWhiteSpace(iface) && _vlanIdByInterfaceName.TryGetValue(iface.Trim(), out var mappedVid)
+                    ? mappedVid
+                    : ExtractVlanIdFromInterfaceName(iface);
+
                 list.Add(new InterfaceIpAddress
                 {
                     IpAddress = ip,
                     PrefixLength = prefix,
                     NetworkCidr = cidr,
                     InterfaceName = iface,
-                    VlanId = ExtractVlanIdFromInterfaceName(iface),
+                    VlanId = vlanId,
                     Comment = kv.GetValueOrDefault("comment")
                 });
             }
@@ -740,6 +896,9 @@ public sealed partial class MikroTikRouterOsCliProfile : IVendorCliProfile
 
     [GeneratedRegex(@"(?<k>[a-zA-Z0-9\-]+)=(?:""(?<qv>[^""]*)""|(?<v>[^\s]+))")]
     private static partial Regex TerseKeyValueRegex();
+
+    [GeneratedRegex(@"^\s*\d+\s+(?:(?<flags>[A-Z]+)\s+)?(?=[a-zA-Z0-9\-]+=)")]
+    private static partial Regex TerseFlagsRegex();
 
     [GeneratedRegex(@"(?:vlan[\.\-_]?|\.)(?<vid>\d{1,4})$", RegexOptions.IgnoreCase)]
     private static partial Regex VlanIfaceRegex();

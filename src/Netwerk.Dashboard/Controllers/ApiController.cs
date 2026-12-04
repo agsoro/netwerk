@@ -139,8 +139,20 @@ public sealed partial class ApiController : ControllerBase, IActionFilter
     }
 
     [HttpGet("audit")]
-    public ActionResult<IReadOnlyList<AuditLogEntry>> GetAuditLogs([FromQuery] int limit = 100) =>
-        Ok(_data.Audit.GetRecent(limit));
+    public ActionResult<IReadOnlyList<AuditLogEntry>> GetAuditLogs([FromQuery] int limit = 100)
+    {
+        var perms = CurrentIdentity.Permissions;
+        if (!perms.GetValueOrDefault("canEditConfig") && !perms.GetValueOrDefault("canManageInventory"))
+        {
+            return ForbiddenResult();
+        }
+
+        return Ok(_data.Audit.GetRecent(limit));
+    }
+
+    [HttpGet("search")]
+    public ActionResult<GlobalSearchResultDto> SearchFleet([FromQuery] string q = "", [FromQuery] int limit = 25) =>
+        Ok(_data.SearchFleet(q, limit));
 
     [HttpGet("alarms")]
     public ActionResult<IReadOnlyList<AlarmRecord>> GetAlarms([FromQuery] bool includeCleared = true, [FromQuery] int limit = 200) =>
@@ -184,6 +196,24 @@ public sealed partial class ApiController : ControllerBase, IActionFilter
         return Ok(new { ok = true });
     }
 
+    private NetwerkConfig ToSafeConfigDto() => new()
+    {
+        Server = _config.Server,
+        Modules = _config.Modules,
+        Polling = _config.Polling,
+        InfluxDb = new InfluxDbConfig
+        {
+            Enabled = _config.InfluxDb.Enabled,
+            Url = _config.InfluxDb.Url,
+            Org = _config.InfluxDb.Org,
+            Bucket = _config.InfluxDb.Bucket,
+            Token = string.Empty,
+            BatchSize = _config.InfluxDb.BatchSize,
+            FlushIntervalSeconds = _config.InfluxDb.FlushIntervalSeconds
+        },
+        TestingSeed = _config.TestingSeed
+    };
+
     [HttpGet("config")]
     public ActionResult<NetwerkConfig> GetConfig()
     {
@@ -192,7 +222,7 @@ public sealed partial class ApiController : ControllerBase, IActionFilter
             return ForbiddenResult();
         }
 
-        return Ok(_config);
+        return Ok(ToSafeConfigDto());
     }
 
     [HttpPut("config")]
@@ -207,12 +237,23 @@ public sealed partial class ApiController : ControllerBase, IActionFilter
         var errors = ConfigValidator.Validate(updated);
         if (errors.Count > 0)
         {
-            return BadRequest(new { errors });
+            return BadRequest(new { error = string.Join("; ", errors), errors });
         }
 
         if (string.IsNullOrWhiteSpace(updated.InfluxDb.Token))
         {
             updated.InfluxDb.Token = _config.InfluxDb.Token;
+        }
+
+        var influxChanged =
+            _config.InfluxDb.Enabled != updated.InfluxDb.Enabled ||
+            !string.Equals(_config.InfluxDb.Url, updated.InfluxDb.Url, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(_config.InfluxDb.Org, updated.InfluxDb.Org, StringComparison.Ordinal) ||
+            !string.Equals(_config.InfluxDb.Bucket, updated.InfluxDb.Bucket, StringComparison.Ordinal) ||
+            !string.Equals(_config.InfluxDb.Token, updated.InfluxDb.Token, StringComparison.Ordinal);
+        if (influxChanged)
+        {
+            _data.ConfigRestartRequired = true;
         }
 
         _config.Modules = updated.Modules;
@@ -233,7 +274,7 @@ public sealed partial class ApiController : ControllerBase, IActionFilter
         }
 
         _data.Audit.Record(idt.User, "update_config", "netwerk.json", "Updated bootstrap config");
-        return Ok(_config);
+        return Ok(ToSafeConfigDto());
     }
 
     [HttpPost("discover")]
@@ -247,7 +288,23 @@ public sealed partial class ApiController : ControllerBase, IActionFilter
 
         try
         {
-            var existing = _data.Inventory.GetDevices().Select(d => d.Host).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var st in _data.GetDeviceStates())
+            {
+                if (!string.IsNullOrWhiteSpace(st.Device.Host))
+                {
+                    existing.Add(st.Device.Host);
+                }
+
+                foreach (var ip in st.IpAddresses)
+                {
+                    if (!string.IsNullOrWhiteSpace(ip.IpAddress))
+                    {
+                        existing.Add(ip.IpAddress);
+                    }
+                }
+            }
+
             var hosts = await _data.Scanner.ScanCidrAsync(request.Cidr, existing, ct, request.SnmpCommunity ?? "public");
             _data.Audit.Record(idt.User, "subnet_discover", request.Cidr, $"Found {hosts.Count} host(s)");
             return Ok(hosts);

@@ -2,32 +2,71 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --bg-canvas: #020617;       /* slate-950 */
+  --bg-surface: #0f172a;      /* slate-900 */
+  --bg-elevated: #1e293b;     /* slate-800 */
+  --border-subtle: #1e293b;   /* slate-800 */
+  --border-default: #334155;  /* slate-700 */
+  --text-primary: #f1f5f9;    /* slate-100 */
+  --text-secondary: #cbd5e1;  /* slate-300 */
+  --text-muted: #94a3b8;      /* slate-400 */
+  --text-dim: #64748b;        /* slate-500 */
+  --accent: #0ea5e9;          /* sky-500 */
+  --success: #10b981;         /* emerald-500 */
+  --warning: #f59e0b;         /* amber-500 */
+  --danger: #f43f5e;          /* rose-500 */
+  --info: #38bdf8;            /* sky-400 */
+}
+
 @layer base {
   body {
-    @apply bg-slate-950 text-slate-100 font-sans;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    @apply bg-slate-950 text-slate-100 font-sans antialiased;
+  }
+
+  *:focus-visible {
+    @apply outline-none ring-2 ring-sky-500/70 ring-offset-1 ring-offset-slate-950;
   }
 }
 
-.card {
-  @apply bg-slate-900/90 border border-slate-800 rounded-xl shadow-sm;
+@layer components {
+  .card {
+    @apply bg-slate-900/90 border border-slate-800 rounded-xl shadow-sm;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 active:bg-sky-700 border border-sky-500/40 text-white text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-950 disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-950 disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-500 active:bg-rose-700 border border-rose-500/40 text-white text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/80 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-950 disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-transparent hover:bg-slate-800/80 border border-transparent text-slate-300 hover:text-slate-100 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-950 disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .input-field {
+    @apply w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 hover:border-slate-600 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500/50 transition-colors disabled:opacity-50;
+  }
+
+  .input-field-auto {
+    @apply w-auto rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 hover:border-slate-600 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500/50 transition-colors disabled:opacity-50;
+  }
+
+  .table-head {
+    @apply bg-slate-900/80 border-b border-slate-800 text-slate-400 uppercase text-[11px] font-medium tracking-wider;
+  }
 }
 
-.btn-primary {
-  @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 border border-sky-500/40 text-white text-xs font-medium whitespace-nowrap transition disabled:opacity-50;
-}
-
-.btn-secondary {
-  @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium whitespace-nowrap transition disabled:opacity-50;
-}
-
-.btn-danger {
-  @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-500 border border-rose-500/40 text-white text-xs font-medium whitespace-nowrap transition disabled:opacity-50;
-}
-
-.input-field {
-  @apply w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 transition-colors;
-}
-
-.table-head {
-  @apply bg-slate-900/80 border-b border-slate-800 text-slate-400 uppercase text-[11px] tracking-wider;
+@layer utilities {
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
 }
