@@ -9,6 +9,7 @@ import {
   FormField,
   Input,
   LoadingState,
+  Modal,
   NoticeBanner,
   PageHeader,
   Select,
@@ -38,6 +39,7 @@ const EMPTY_CRED_FORM = {
 export function ConfigPage({ identity }: { identity: UserIdentity }) {
   const [creds, setCreds] = useState<CredentialProfileSummary[]>([]);
   const [credForm, setCredForm] = useState(EMPTY_CRED_FORM);
+  const [credModalOpen, setCredModalOpen] = useState(false);
   const [cfg, setCfg] = useState<NetwerkConfigDto | null>(null);
   const [audit, setAudit] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -108,6 +110,7 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
         sshPrivateKeyPem: credForm.sshPrivateKeyPem || null
       });
       setCredForm(EMPTY_CRED_FORM);
+      setCredModalOpen(false);
       const msg = 'Credential profile encrypted and saved to SQLite.';
       setNotice(msg);
       toast.success(msg);
@@ -121,6 +124,11 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
     }
   };
 
+  const openCreateCred = () => {
+    setCredForm(EMPTY_CRED_FORM);
+    setCredModalOpen(true);
+  };
+
   const editCred = (c: CredentialProfileSummary) => {
     setCredForm({
       ...EMPTY_CRED_FORM,
@@ -132,6 +140,7 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
       snmpPrivProtocol: c.snmpPrivProtocol ?? 'AES128',
       sshUsername: c.sshUsername ?? ''
     });
+    setCredModalOpen(true);
   };
 
   const confirmDeleteCred = (c: CredentialProfileSummary) => {
@@ -244,199 +253,12 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
       {notice && <NoticeBanner message={notice} tone="success" onDismiss={() => setNotice(null)} />}
 
       <Card class="space-y-4">
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between gap-2">
           <h2 class="font-semibold text-slate-200">Encrypted Credential Profiles (SQLite + DataProtection)</h2>
-          {credForm.id && (
-            <Button variant="secondary" size="sm" onClick={() => setCredForm(EMPTY_CRED_FORM)}>
-              Cancel Edit
-            </Button>
-          )}
+          <Button variant="primary" size="sm" onClick={openCreateCred}>
+            + Add Credential Profile
+          </Button>
         </div>
-
-        <form onSubmit={saveCred} class="grid grid-cols-1 md:grid-cols-4 gap-3">
-          <FormField label="Profile Name" required>
-            <Input
-              placeholder="Profile Name"
-              required
-              value={credForm.name}
-              onInput={(e) => setCredForm({ ...credForm, name: (e.target as HTMLInputElement).value })}
-            />
-          </FormField>
-          <FormField label="Protocol">
-            <Select
-              value={credForm.protocol}
-              onChange={(e) => setCredForm({ ...credForm, protocol: (e.target as HTMLSelectElement).value })}
-            >
-              <option value="snmp+ssh">SNMP v2c + SSH</option>
-              <option value="snmpv3+ssh">SNMP v3 + SSH</option>
-              <option value="opnsense-api">OPNsense REST API (Key + Secret)</option>
-              <option value="proxmox-api">Proxmox VE API (Token ID + Secret)</option>
-              <option value="snmpv2c">SNMP v2c</option>
-              <option value="snmpv3">SNMP v3 (AuthPriv / AuthNoPriv)</option>
-              <option value="ssh">SSH Only</option>
-            </Select>
-          </FormField>
-
-          {showOpnsenseApi && (
-            <>
-              <FormField label="OPNsense API Key">
-                <Input
-                  placeholder="OPNsense API Key"
-                  value={credForm.sshUsername}
-                  onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-              <FormField label="OPNsense API Secret">
-                <Input
-                  type="password"
-                  placeholder={credForm.id ? 'Leave blank to keep' : 'OPNsense API Secret'}
-                  value={credForm.sshPassword}
-                  onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-            </>
-          )}
-
-          {showProxmoxApi && (
-            <>
-              <FormField label="Proxmox Token ID">
-                <Input
-                  placeholder="e.g. root@pam!netwerk"
-                  value={credForm.sshUsername}
-                  onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-              <FormField label="Proxmox Token Secret">
-                <Input
-                  type="password"
-                  placeholder={credForm.id ? 'Leave blank to keep' : 'Proxmox API Token Secret'}
-                  value={credForm.sshPassword}
-                  onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-            </>
-          )}
-
-          {showSnmpV2 && (
-            <FormField label="SNMP Community">
-              <Input
-                type="password"
-                placeholder={credForm.id ? 'Leave blank to keep' : 'SNMP Community'}
-                value={credForm.snmpCommunity}
-                onInput={(e) => setCredForm({ ...credForm, snmpCommunity: (e.target as HTMLInputElement).value })}
-              />
-            </FormField>
-          )}
-
-          {showSnmpV3 && (
-            <>
-              <FormField label="SNMPv3 Username" required>
-                <Input
-                  placeholder="SNMPv3 Username"
-                  required
-                  value={credForm.snmpUsername}
-                  onInput={(e) => setCredForm({ ...credForm, snmpUsername: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-              <FormField label="SNMPv3 Auth Protocol">
-                <Select
-                  value={credForm.snmpAuthProtocol}
-                  onChange={(e) =>
-                    setCredForm({ ...credForm, snmpAuthProtocol: (e.target as HTMLSelectElement).value })
-                  }
-                >
-                  <option value="SHA1">Auth: SHA-1</option>
-                  <option value="SHA256">Auth: SHA-256</option>
-                  <option value="SHA384">Auth: SHA-384</option>
-                  <option value="SHA512">Auth: SHA-512</option>
-                  <option value="MD5">Auth: MD5</option>
-                  <option value="None">Auth: None (noAuthNoPriv)</option>
-                </Select>
-              </FormField>
-              {credForm.snmpAuthProtocol !== 'None' && (
-                <FormField label="SNMPv3 Auth Password">
-                  <Input
-                    type="password"
-                    placeholder={credForm.id ? 'Leave blank to keep' : 'SNMPv3 Auth Password'}
-                    value={credForm.snmpAuthPassword}
-                    onInput={(e) =>
-                      setCredForm({ ...credForm, snmpAuthPassword: (e.target as HTMLInputElement).value })
-                    }
-                  />
-                </FormField>
-              )}
-              {credForm.snmpAuthProtocol !== 'None' && (
-                <FormField label="SNMPv3 Privacy Protocol">
-                  <Select
-                    value={credForm.snmpPrivProtocol}
-                    onChange={(e) =>
-                      setCredForm({ ...credForm, snmpPrivProtocol: (e.target as HTMLSelectElement).value })
-                    }
-                  >
-                    <option value="AES128">Privacy: AES-128</option>
-                    <option value="AES192">Privacy: AES-192</option>
-                    <option value="AES256">Privacy: AES-256</option>
-                    <option value="DES">Privacy: DES</option>
-                    <option value="None">Privacy: None (authNoPriv)</option>
-                  </Select>
-                </FormField>
-              )}
-              {credForm.snmpAuthProtocol !== 'None' && credForm.snmpPrivProtocol !== 'None' && (
-                <FormField label="SNMPv3 Privacy Password">
-                  <Input
-                    type="password"
-                    placeholder={credForm.id ? 'Leave blank to keep' : 'SNMPv3 Priv Password'}
-                    value={credForm.snmpPrivPassword}
-                    onInput={(e) =>
-                      setCredForm({ ...credForm, snmpPrivPassword: (e.target as HTMLInputElement).value })
-                    }
-                  />
-                </FormField>
-              )}
-            </>
-          )}
-
-          {showSsh && (
-            <>
-              <FormField label="SSH Username">
-                <Input
-                  placeholder="SSH Username"
-                  value={credForm.sshUsername}
-                  onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-              <FormField label="SSH Password">
-                <Input
-                  type="password"
-                  placeholder={credForm.id ? 'Leave blank to keep' : 'SSH Password'}
-                  value={credForm.sshPassword}
-                  onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-              <FormField label="SSH Private Key PEM (optional)" class="md:col-span-4">
-                <Textarea
-                  class="font-mono text-xs"
-                  rows={2}
-                  placeholder={
-                    credForm.id
-                      ? 'Leave blank to keep existing'
-                      : 'Optional SSH Private Key PEM (-----BEGIN OPENSSH PRIVATE KEY-----)'
-                  }
-                  value={credForm.sshPrivateKeyPem}
-                  onInput={(e) =>
-                    setCredForm({ ...credForm, sshPrivateKeyPem: (e.target as HTMLTextAreaElement).value })
-                  }
-                />
-              </FormField>
-            </>
-          )}
-
-          <div class="md:col-span-4 flex justify-end">
-            <Button type="submit" variant="primary" loading={savingCred}>
-              {credForm.id ? 'Update Credential Profile' : 'Save Credential Profile'}
-            </Button>
-          </div>
-        </form>
 
         {loading && creds.length === 0 ? (
           <LoadingState label="Loading credential profiles…" compact />
@@ -444,7 +266,12 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
           <EmptyState
             icon="config"
             title="No credential profiles yet"
-            description="Create an encrypted SNMP, SSH, OPNsense, or Proxmox API credential profile above."
+            description="Create an encrypted SNMP, SSH, OPNsense, or Proxmox API credential profile."
+            action={
+              <Button variant="primary" size="sm" onClick={openCreateCred}>
+                + Add Credential Profile
+              </Button>
+            }
             compact
           />
         ) : (
@@ -696,6 +523,213 @@ export function ConfigPage({ identity }: { identity: UserIdentity }) {
           </div>
         )}
       </Card>
+
+      {credModalOpen && (
+        <Modal
+          size="lg"
+          title={credForm.id ? 'Edit Credential Profile' : 'Add Credential Profile'}
+          subtitle="Secrets are encrypted at rest using ASP.NET Core DataProtection."
+          onClose={() => {
+            setCredModalOpen(false);
+            setCredForm(EMPTY_CRED_FORM);
+          }}
+          footer={
+            <div class="flex items-center justify-end gap-2">
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setCredModalOpen(false);
+                  setCredForm(EMPTY_CRED_FORM);
+                }}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" form="cred-profile-form" variant="primary" loading={savingCred}>
+                {credForm.id ? 'Update Credential Profile' : 'Save Credential Profile'}
+              </Button>
+            </div>
+          }
+        >
+          <form id="cred-profile-form" onSubmit={saveCred} class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <FormField label="Profile Name" required>
+              <Input
+                placeholder="Profile Name"
+                required
+                value={credForm.name}
+                onInput={(e) => setCredForm({ ...credForm, name: (e.target as HTMLInputElement).value })}
+              />
+            </FormField>
+            <FormField label="Protocol">
+              <Select
+                value={credForm.protocol}
+                onChange={(e) => setCredForm({ ...credForm, protocol: (e.target as HTMLSelectElement).value })}
+              >
+                <option value="snmp+ssh">SNMP v2c + SSH</option>
+                <option value="snmpv3+ssh">SNMP v3 + SSH</option>
+                <option value="opnsense-api">OPNsense REST API (Key + Secret)</option>
+                <option value="proxmox-api">Proxmox VE API (Token ID + Secret)</option>
+                <option value="snmpv2c">SNMP v2c</option>
+                <option value="snmpv3">SNMP v3 (AuthPriv / AuthNoPriv)</option>
+                <option value="ssh">SSH Only</option>
+              </Select>
+            </FormField>
+
+            {showOpnsenseApi && (
+              <>
+                <FormField label="OPNsense API Key">
+                  <Input
+                    placeholder="OPNsense API Key"
+                    value={credForm.sshUsername}
+                    onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
+                  />
+                </FormField>
+                <FormField label="OPNsense API Secret">
+                  <Input
+                    type="password"
+                    placeholder={credForm.id ? 'Leave blank to keep' : 'OPNsense API Secret'}
+                    value={credForm.sshPassword}
+                    onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
+                  />
+                </FormField>
+              </>
+            )}
+
+            {showProxmoxApi && (
+              <>
+                <FormField label="Proxmox Token ID">
+                  <Input
+                    placeholder="e.g. root@pam!netwerk"
+                    value={credForm.sshUsername}
+                    onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
+                  />
+                </FormField>
+                <FormField label="Proxmox Token Secret">
+                  <Input
+                    type="password"
+                    placeholder={credForm.id ? 'Leave blank to keep' : 'Proxmox API Token Secret'}
+                    value={credForm.sshPassword}
+                    onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
+                  />
+                </FormField>
+              </>
+            )}
+
+            {showSnmpV2 && (
+              <FormField label="SNMP Community" class="sm:col-span-2">
+                <Input
+                  type="password"
+                  placeholder={credForm.id ? 'Leave blank to keep' : 'SNMP Community'}
+                  value={credForm.snmpCommunity}
+                  onInput={(e) => setCredForm({ ...credForm, snmpCommunity: (e.target as HTMLInputElement).value })}
+                />
+              </FormField>
+            )}
+
+            {showSnmpV3 && (
+              <>
+                <FormField label="SNMPv3 Username" required>
+                  <Input
+                    placeholder="SNMPv3 Username"
+                    required
+                    value={credForm.snmpUsername}
+                    onInput={(e) => setCredForm({ ...credForm, snmpUsername: (e.target as HTMLInputElement).value })}
+                  />
+                </FormField>
+                <FormField label="SNMPv3 Auth Protocol">
+                  <Select
+                    value={credForm.snmpAuthProtocol}
+                    onChange={(e) =>
+                      setCredForm({ ...credForm, snmpAuthProtocol: (e.target as HTMLSelectElement).value })
+                    }
+                  >
+                    <option value="SHA1">Auth: SHA-1</option>
+                    <option value="SHA256">Auth: SHA-256</option>
+                    <option value="SHA384">Auth: SHA-384</option>
+                    <option value="SHA512">Auth: SHA-512</option>
+                    <option value="MD5">Auth: MD5</option>
+                    <option value="None">Auth: None (noAuthNoPriv)</option>
+                  </Select>
+                </FormField>
+                {credForm.snmpAuthProtocol !== 'None' && (
+                  <FormField label="SNMPv3 Auth Password">
+                    <Input
+                      type="password"
+                      placeholder={credForm.id ? 'Leave blank to keep' : 'SNMPv3 Auth Password'}
+                      value={credForm.snmpAuthPassword}
+                      onInput={(e) =>
+                        setCredForm({ ...credForm, snmpAuthPassword: (e.target as HTMLInputElement).value })
+                      }
+                    />
+                  </FormField>
+                )}
+                {credForm.snmpAuthProtocol !== 'None' && (
+                  <FormField label="SNMPv3 Privacy Protocol">
+                    <Select
+                      value={credForm.snmpPrivProtocol}
+                      onChange={(e) =>
+                        setCredForm({ ...credForm, snmpPrivProtocol: (e.target as HTMLSelectElement).value })
+                      }
+                    >
+                      <option value="AES128">Privacy: AES-128</option>
+                      <option value="AES192">Privacy: AES-192</option>
+                      <option value="AES256">Privacy: AES-256</option>
+                      <option value="DES">Privacy: DES</option>
+                      <option value="None">Privacy: None (authNoPriv)</option>
+                    </Select>
+                  </FormField>
+                )}
+                {credForm.snmpAuthProtocol !== 'None' && credForm.snmpPrivProtocol !== 'None' && (
+                  <FormField label="SNMPv3 Privacy Password" class="sm:col-span-2">
+                    <Input
+                      type="password"
+                      placeholder={credForm.id ? 'Leave blank to keep' : 'SNMPv3 Priv Password'}
+                      value={credForm.snmpPrivPassword}
+                      onInput={(e) =>
+                        setCredForm({ ...credForm, snmpPrivPassword: (e.target as HTMLInputElement).value })
+                      }
+                    />
+                  </FormField>
+                )}
+              </>
+            )}
+
+            {showSsh && (
+              <>
+                <FormField label="SSH Username">
+                  <Input
+                    placeholder="SSH Username"
+                    value={credForm.sshUsername}
+                    onInput={(e) => setCredForm({ ...credForm, sshUsername: (e.target as HTMLInputElement).value })}
+                  />
+                </FormField>
+                <FormField label="SSH Password">
+                  <Input
+                    type="password"
+                    placeholder={credForm.id ? 'Leave blank to keep' : 'SSH Password'}
+                    value={credForm.sshPassword}
+                    onInput={(e) => setCredForm({ ...credForm, sshPassword: (e.target as HTMLInputElement).value })}
+                  />
+                </FormField>
+                <FormField label="SSH Private Key PEM (optional)" class="sm:col-span-2">
+                  <Textarea
+                    class="font-mono text-xs"
+                    rows={3}
+                    placeholder={
+                      credForm.id
+                        ? 'Leave blank to keep existing'
+                        : 'Optional SSH Private Key PEM (-----BEGIN OPENSSH PRIVATE KEY-----)'
+                    }
+                    value={credForm.sshPrivateKeyPem}
+                    onInput={(e) =>
+                      setCredForm({ ...credForm, sshPrivateKeyPem: (e.target as HTMLTextAreaElement).value })
+                    }
+                  />
+                </FormField>
+              </>
+            )}
+          </form>
+        </Modal>
+      )}
 
       <ConfirmDialog {...confirmState} />
     </div>

@@ -9,6 +9,7 @@ import {
   FormField,
   Input,
   LoadingState,
+  Modal,
   NoticeBanner,
   PageHeader,
   Select,
@@ -26,6 +27,7 @@ export function TestsPage({ identity }: { identity: UserIdentity }) {
   const [adHoc, setAdHoc] = useState({ testType: 'ping', source: 'host', target: '1.1.1.1', port: 443 });
   const [running, setRunning] = useState(false);
   const [savingDef, setSavingDef] = useState(false);
+  const [showNewDefModal, setShowNewDefModal] = useState(false);
   const [runningDefId, setRunningDefId] = useState<string | null>(null);
   const [lastOutput, setLastOutput] = useState<NetworkTestResult | null>(null);
 
@@ -120,6 +122,7 @@ export function TestsPage({ identity }: { identity: UserIdentity }) {
       });
       toast.success(`Scheduled check "${newDef.name}" added.`);
       setNewDef({ ...newDef, name: '', target: '' });
+      setShowNewDefModal(false);
       loadTests();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to save scheduled check.';
@@ -264,94 +267,19 @@ export function TestsPage({ identity }: { identity: UserIdentity }) {
 
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card class="space-y-4">
-          <div class="flex items-center justify-between">
-            <h3 class="text-sm font-semibold text-slate-200">Scheduled Synthetic Checks</h3>
-            <Badge variant="neutral" size="xs">
-              {defs.length}
-            </Badge>
-          </div>
-
-          {canRun && (
-            <form onSubmit={saveScheduled} class="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 border-b border-slate-800">
-              <FormField label="Check Name" required>
-                <Input
-                  placeholder="e.g. Core DNS SLA"
-                  required
-                  value={newDef.name}
-                  onInput={(e) => setNewDef({ ...newDef, name: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-              <FormField label="Target" required>
-                <Input
-                  placeholder="IP or Hostname"
-                  required
-                  value={newDef.target}
-                  onInput={(e) => setNewDef({ ...newDef, target: (e.target as HTMLInputElement).value })}
-                />
-              </FormField>
-              <FormField label="Test Type">
-                <Select
-                  value={newDef.testType}
-                  onChange={(e) => setNewDef({ ...newDef, testType: (e.target as HTMLSelectElement).value })}
-                >
-                  <option value="ping">ICMP Ping</option>
-                  <option value="tcp">TCP Port</option>
-                  <option value="dns">DNS</option>
-                  <option value="ssh-ping">SSH /ping</option>
-                </Select>
-              </FormField>
-              <FormField label="Source">
-                <Select
-                  value={newDef.source}
-                  onChange={(e) => setNewDef({ ...newDef, source: (e.target as HTMLSelectElement).value })}
-                >
-                  <option value="host">Netwerk Host</option>
-                  {devices.map((d) => (
-                    <option key={d.device.id} value={d.device.id}>
-                      {d.device.name}
-                    </option>
-                  ))}
-                </Select>
-              </FormField>
-              <FormField label="Interval (s)">
-                <Input
-                  type="number"
-                  min={10}
-                  value={newDef.intervalSeconds}
-                  onInput={(e) =>
-                    setNewDef({ ...newDef, intervalSeconds: Number((e.target as HTMLInputElement).value) || 60 })
-                  }
-                />
-              </FormField>
-              <FormField label="Max Latency SLA (ms)">
-                <Input
-                  type="number"
-                  min={1}
-                  value={newDef.maxLatencyMs}
-                  onInput={(e) =>
-                    setNewDef({ ...newDef, maxLatencyMs: Number((e.target as HTMLInputElement).value) || 50 })
-                  }
-                />
-              </FormField>
-              {newDef.testType === 'tcp' && (
-                <FormField label="TCP Port" class="sm:col-span-2">
-                  <Input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    placeholder="e.g. 443"
-                    value={newDef.port}
-                    onInput={(e) =>
-                      setNewDef({ ...newDef, port: Number((e.target as HTMLInputElement).value) || 443 })
-                    }
-                  />
-                </FormField>
-              )}
-              <Button type="submit" variant="primary" loading={savingDef} class="sm:col-span-2 w-full">
-                Add Scheduled Check
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <h3 class="text-sm font-semibold text-slate-200">Scheduled Synthetic Checks</h3>
+              <Badge variant="neutral" size="xs">
+                {defs.length}
+              </Badge>
+            </div>
+            {canRun && (
+              <Button variant="primary" size="sm" onClick={() => setShowNewDefModal(true)}>
+                + Add Check
               </Button>
-            </form>
-          )}
+            )}
+          </div>
 
           {loading && defs.length === 0 ? (
             <LoadingState label="Loading scheduled checks…" compact />
@@ -359,7 +287,14 @@ export function TestsPage({ identity }: { identity: UserIdentity }) {
             <EmptyState
               icon="tests"
               title="No scheduled checks"
-              description="Add a synthetic SLA check above to continuously monitor latency and reachability."
+              description="Add a synthetic SLA check to continuously monitor latency and reachability."
+              action={
+                canRun ? (
+                  <Button variant="primary" size="sm" onClick={() => setShowNewDefModal(true)}>
+                    + Add Check
+                  </Button>
+                ) : undefined
+              }
               compact
             />
           ) : (
@@ -427,6 +362,102 @@ export function TestsPage({ identity }: { identity: UserIdentity }) {
           )}
         </Card>
       </div>
+
+      {showNewDefModal && canRun && (
+        <Modal
+          size="md"
+          title="Add Scheduled Synthetic Check"
+          subtitle="Continuously monitor reachability and latency SLA thresholds."
+          onClose={() => setShowNewDefModal(false)}
+          footer={
+            <div class="flex items-center justify-end gap-2">
+              <Button variant="secondary" onClick={() => setShowNewDefModal(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" form="scheduled-check-form" variant="primary" loading={savingDef}>
+                Add Scheduled Check
+              </Button>
+            </div>
+          }
+        >
+          <form id="scheduled-check-form" onSubmit={saveScheduled} class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <FormField label="Check Name" required>
+              <Input
+                placeholder="e.g. Core DNS SLA"
+                required
+                value={newDef.name}
+                onInput={(e) => setNewDef({ ...newDef, name: (e.target as HTMLInputElement).value })}
+              />
+            </FormField>
+            <FormField label="Target" required>
+              <Input
+                placeholder="IP or Hostname"
+                required
+                value={newDef.target}
+                onInput={(e) => setNewDef({ ...newDef, target: (e.target as HTMLInputElement).value })}
+              />
+            </FormField>
+            <FormField label="Test Type">
+              <Select
+                value={newDef.testType}
+                onChange={(e) => setNewDef({ ...newDef, testType: (e.target as HTMLSelectElement).value })}
+              >
+                <option value="ping">ICMP Ping</option>
+                <option value="tcp">TCP Port</option>
+                <option value="dns">DNS</option>
+                <option value="ssh-ping">SSH /ping</option>
+              </Select>
+            </FormField>
+            <FormField label="Source">
+              <Select
+                value={newDef.source}
+                onChange={(e) => setNewDef({ ...newDef, source: (e.target as HTMLSelectElement).value })}
+              >
+                <option value="host">Netwerk Host</option>
+                {devices.map((d) => (
+                  <option key={d.device.id} value={d.device.id}>
+                    {d.device.name}
+                  </option>
+                ))}
+              </Select>
+            </FormField>
+            <FormField label="Interval (s)">
+              <Input
+                type="number"
+                min={10}
+                value={newDef.intervalSeconds}
+                onInput={(e) =>
+                  setNewDef({ ...newDef, intervalSeconds: Number((e.target as HTMLInputElement).value) || 60 })
+                }
+              />
+            </FormField>
+            <FormField label="Max Latency SLA (ms)">
+              <Input
+                type="number"
+                min={1}
+                value={newDef.maxLatencyMs}
+                onInput={(e) =>
+                  setNewDef({ ...newDef, maxLatencyMs: Number((e.target as HTMLInputElement).value) || 50 })
+                }
+              />
+            </FormField>
+            {newDef.testType === 'tcp' && (
+              <FormField label="TCP Port" class="sm:col-span-2">
+                <Input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  placeholder="e.g. 443"
+                  value={newDef.port}
+                  onInput={(e) =>
+                    setNewDef({ ...newDef, port: Number((e.target as HTMLInputElement).value) || 443 })
+                  }
+                />
+              </FormField>
+            )}
+          </form>
+        </Modal>
+      )}
 
       <ConfirmDialog {...confirmState} />
     </div>

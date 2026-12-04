@@ -1,7 +1,7 @@
 import { useState } from 'preact/hooks';
 import { api } from '../api';
 import type { CredentialProfileSummary, DiscoveredHost } from '../types';
-import { Badge, Button, Input, NoticeBanner, Select } from './ui';
+import { Badge, Button, Input, Modal, NoticeBanner, Select } from './ui';
 
 interface SubnetScannerPanelProps {
   creds: CredentialProfileSummary[];
@@ -107,24 +107,16 @@ export function SubnetScannerPanel({ creds, onOnboarded, onNotice, onClose }: Su
   const selectedUnmanaged = discovered.filter((h) => !h.alreadyManaged && selectedIps[h.ipAddress]);
 
   return (
-    <div class="card p-4 space-y-4 border-sky-500/30">
-      <div class="flex items-center justify-between gap-3">
-        <div>
-          <h2 class="font-semibold text-slate-100 text-sm">CIDR Subnet Discovery &amp; Onboarding</h2>
-          <p class="text-xs text-slate-400">
-            Probes ICMP, SSH (:22), SNMP v2c (:161), MikroTik WinBox (:8291), OPNsense (:443/:8443), and Proxmox VE (:8006) in parallel.
-          </p>
-        </div>
-        {onClose && (
-          <Button variant="secondary" size="sm" onClick={onClose}>
-            Close
-          </Button>
+    <Modal
+      size="2xl"
+      title="CIDR Subnet Discovery & Onboarding"
+      subtitle="Probes ICMP, SSH (:22), SNMP v2c (:161), MikroTik WinBox (:8291), OPNsense (:443/:8443), and Proxmox VE (:8006) in parallel."
+      onClose={onClose ?? (() => {})}
+    >
+      <div class="space-y-4">
+        {localError && (
+          <NoticeBanner tone="error" message={localError} onDismiss={() => setLocalError(null)} />
         )}
-      </div>
-
-      {localError && (
-        <NoticeBanner tone="error" message={localError} onDismiss={() => setLocalError(null)} />
-      )}
 
       <form onSubmit={handleScan} class="grid grid-cols-1 md:grid-cols-5 gap-3">
         <Input
@@ -270,6 +262,7 @@ export function SubnetScannerPanel({ creds, onOnboarded, onNotice, onClose }: Su
           </div>
         </div>
       )}
-    </div>
+      </div>
+    </Modal>
   );
 }
