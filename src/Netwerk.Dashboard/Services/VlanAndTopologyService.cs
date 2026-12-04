@@ -1816,29 +1816,14 @@ public sealed partial class DashboardDataService
             reasons.Add($"VLAN {v} untagged on source but tagged on target");
         }
 
-        // 3. Tagged VLAN set mismatch (when both sides carry tagged VLANs or are L2 switch ports)
-        if (!srcTaggedSet.SetEquals(dstTaggedSet))
+        // 3. Disjoint VLANs (both sides have VLANs configured, yet zero VLANs can pass across the link).
+        // Note: Normal asymmetric trunk pruning (one side carrying a superset of tagged VLANs while
+        // sharing the needed VLANs with matching tagging) is valid and NOT a mismatch.
+        var srcAll = srcTaggedSet.Union(srcUntaggedSet).ToHashSet();
+        var dstAll = dstTaggedSet.Union(dstUntaggedSet).ToHashSet();
+        if (srcAll.Count > 0 && dstAll.Count > 0 && !srcAll.Overlaps(dstAll))
         {
-            var missingOnTarget = srcTaggedSet.Except(dstTaggedSet).Except(taggedVsUntagged).OrderBy(v => v).ToList();
-            var missingOnSource = dstTaggedSet.Except(srcTaggedSet).Except(taggedVsUntagged).OrderBy(v => v).ToList();
-
-            if (missingOnTarget.Count == 1)
-            {
-                reasons.Add($"VLAN {missingOnTarget[0]} missing on target (tagged on source)");
-            }
-            else if (missingOnTarget.Count > 1)
-            {
-                reasons.Add($"VLANs {string.Join(", ", missingOnTarget)} missing on target (tagged on source)");
-            }
-
-            if (missingOnSource.Count == 1)
-            {
-                reasons.Add($"VLAN {missingOnSource[0]} missing on source (tagged on target)");
-            }
-            else if (missingOnSource.Count > 1)
-            {
-                reasons.Add($"VLANs {string.Join(", ", missingOnSource)} missing on source (tagged on target)");
-            }
+            reasons.Add($"No common VLANs (source: {string.Join(", ", srcAll.OrderBy(v => v))}; target: {string.Join(", ", dstAll.OrderBy(v => v))})");
         }
 
         return reasons.Count > 0 ? (true, string.Join("; ", reasons)) : (false, null);
@@ -2782,6 +2767,47 @@ public sealed partial class DashboardDataService
             var (isL3, gatewayIp) = DetectL3Transition(
                 fromNode, toNode, fromState, toState, egressPort, ingressPort, egressMode, ingressMode);
 
+            var hopMismatch = edge.VlanMismatch;
+            var hopMismatchReason = edge.VlanMismatchReason;
+            if (filterVlanId.HasValue && !isL3)
+            {
+                var vid = filterVlanId.Value;
+                var egressHasTagged = egressTagged.Contains(vid);
+                var egressHasUntagged = egressUntagged.Contains(vid) || egressPvid == vid;
+                var ingressHasTagged = ingressTagged.Contains(vid);
+                var ingressHasUntagged = ingressUntagged.Contains(vid) || ingressPvid == vid;
+                var egressHas = egressHasTagged || egressHasUntagged;
+                var ingressHas = ingressHasTagged || ingressHasUntagged;
+
+                if (egressAll.Count > 0 && ingressAll.Count > 0)
+                {
+                    if (egressHas && ingressHas)
+                    {
+                        if ((egressHasTagged && !ingressHasTagged && ingressHasUntagged) ||
+                            (!egressHasTagged && egressHasUntagged && ingressHasTagged))
+                        {
+                            hopMismatch = true;
+                            hopMismatchReason = $"VLAN {vid} tagged/untagged conflict across hop";
+                        }
+                        else
+                        {
+                            hopMismatch = false;
+                            hopMismatchReason = null;
+                        }
+                    }
+                    else if (egressHas && !ingressHas)
+                    {
+                        hopMismatch = true;
+                        hopMismatchReason = $"VLAN {vid} missing on ingress port {ingressPort}";
+                    }
+                    else if (!egressHas && ingressHas)
+                    {
+                        hopMismatch = true;
+                        hopMismatchReason = $"VLAN {vid} missing on egress port {egressPort}";
+                    }
+                }
+            }
+
             hops.Add(new TopologyPathHopDto
             {
                 HopIndex = i,
@@ -2814,8 +2840,8 @@ public sealed partial class DashboardDataService
                 IngressTaggedVlans = ingressTagged.ToList(),
                 IngressUntaggedVlans = ingressUntagged.ToList(),
                 SharedVlans = sharedVlans,
-                VlanMismatch = edge.VlanMismatch,
-                VlanMismatchReason = edge.VlanMismatchReason,
+                VlanMismatch = hopMismatch,
+                VlanMismatchReason = hopMismatchReason,
                 IsL3Transition = isL3,
                 GatewayIp = gatewayIp
             });

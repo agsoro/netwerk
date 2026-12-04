@@ -1475,4 +1475,66 @@ public sealed class DashboardTests : IDisposable
         Assert.Equal(["r20", "sw15"], onlyPath.NodeIds);
         Assert.DoesNotContain(trace.Paths, p => p.NodeIds.Contains(capsman.Id));
     }
+
+    [Fact]
+    public void DashboardDataService_AsymmetricTrunkPruningIsNotFlaggedAsVlanMismatch()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-pruned-trunk.db"), new PassThroughSecretProtector());
+        var swB2 = inv.UpsertDevice(new ManagedDevice { Id = "sw-b2", Name = "Floor-B2-22", Host = "10.192.10.22", VendorProfile = "mikrotik-routeros" });
+        var r20 = inv.UpsertDevice(new ManagedDevice { Id = "r20", Name = "Router-P1-20", Host = "10.192.10.20", VendorProfile = "mikrotik-routeros" });
+
+        // Floor-B2-22 only needs VLANs 10 & 40; Router-P1-20 carries a superset {2, 10, 20, 30, 40}.
+        inv.SaveDeviceSnapshot(
+            swB2.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "sfp-sfpplus1", OperStatus = "up", AdminStatus = "up", TaggedVlans = [10, 40] }],
+            [
+                new PortVlanMembership { DeviceId = swB2.Id, DeviceName = swB2.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = swB2.Id, DeviceName = swB2.Name, VlanId = 40, VlanName = "ACCESS", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" }
+            ],
+            [new NeighborLink { LocalDeviceId = swB2.Id, LocalInterface = "sfp-sfpplus1", RemoteSystemName = "Router-P1-20", RemoteInterface = "sfp-sfpplus19", Protocol = "lldp" }]);
+
+        inv.SaveDeviceSnapshot(
+            r20.Id,
+            [new DeviceInterface { IfIndex = 19, Name = "sfp-sfpplus19", OperStatus = "up", AdminStatus = "up", TaggedVlans = [2, 10, 20, 30, 40] }],
+            [
+                new PortVlanMembership { DeviceId = r20.Id, DeviceName = r20.Name, VlanId = 2, VlanName = "WAN", InterfaceName = "sfp-sfpplus19", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = r20.Id, DeviceName = r20.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "sfp-sfpplus19", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = r20.Id, DeviceName = r20.Name, VlanId = 20, VlanName = "LAN", InterfaceName = "sfp-sfpplus19", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = r20.Id, DeviceName = r20.Name, VlanId = 30, VlanName = "SRV", InterfaceName = "sfp-sfpplus19", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = r20.Id, DeviceName = r20.Name, VlanId = 40, VlanName = "ACCESS", InterfaceName = "sfp-sfpplus19", IsTagged = true, Mode = "trunk" }
+            ],
+            [new NeighborLink { LocalDeviceId = r20.Id, LocalInterface = "sfp-sfpplus19", RemoteSystemName = "Floor-B2-22", RemoteInterface = "sfp-sfpplus1", Protocol = "lldp" }]);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-pruned-trunk.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-pruned-trunk.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-pruned-trunk.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-pruned-trunk.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-pruned-trunk.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var topo = svc.GetTopologyGraph();
+        var edge = Assert.Single(topo.Edges);
+        Assert.False(edge.VlanMismatch);
+
+        // Tracing VLAN 40 succeeds with no mismatch
+        var trace40 = svc.TraceTopologyPath("Floor-B2-22", "Router-P1-20", vlanId: 40);
+        var path40 = Assert.Single(trace40.Paths);
+        Assert.False(path40.HasVlanMismatch);
+        Assert.Contains(40, path40.EndToEndVlans);
+
+        // Tracing VLAN 30 (which IS missing on Floor-B2-22) DOES report a mismatch on that hop
+        var trace30 = svc.TraceTopologyPath("Floor-B2-22", "Router-P1-20", vlanId: 30);
+        var path30 = Assert.Single(trace30.Paths);
+        Assert.True(path30.HasVlanMismatch);
+    }
 }
