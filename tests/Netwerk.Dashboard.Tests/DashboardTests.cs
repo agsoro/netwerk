@@ -1437,4 +1437,42 @@ public sealed class DashboardTests : IDisposable
         Assert.Equal(["sw-b2", "sw-p1"], onlyPath.NodeIds);
         Assert.DoesNotContain(trace.Paths, p => p.NodeIds.Contains(vmTool2.Id));
     }
+
+    [Fact]
+    public void DashboardDataService_NeverHairpinsThroughCapsmanVmSinglePort()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-capsman.db"), new PassThroughSecretProtector());
+        var r20 = inv.UpsertDevice(new ManagedDevice { Id = "r20", Name = "Router-P1-20", Host = "10.192.10.20", VendorProfile = "mikrotik-routeros" });
+        var sw15 = inv.UpsertDevice(new ManagedDevice { Id = "sw15", Name = "Floor-P1-15", Host = "10.192.10.15", VendorProfile = "mikrotik-routeros" });
+        var capsman = inv.UpsertDevice(new ManagedDevice { Id = "vm-capsman", Name = "Capsman", Host = "10.192.10.35", VendorProfile = "mikrotik-routeros" });
+
+        // Even if two links hit Capsman's single ether1 port, path tracing must never hairpin ether1 -> ether1
+        inv.AddManualTopologyLink(new ManualTopologyLink { SourceDeviceId = r20.Id, SourceInterface = "sfp-sfpplus22", TargetDeviceId = capsman.Id, TargetInterface = "ether1" });
+        inv.AddManualTopologyLink(new ManualTopologyLink { SourceDeviceId = capsman.Id, SourceInterface = "ether1", TargetDeviceId = sw15.Id, TargetInterface = "sfp-sfpplus1" });
+        inv.AddManualTopologyLink(new ManualTopologyLink { SourceDeviceId = r20.Id, SourceInterface = "sfp-sfpplus1", TargetDeviceId = sw15.Id, TargetInterface = "sfp-sfpplus2" });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-capsman.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-capsman.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-capsman.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-capsman.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-capsman.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        svc.GetDeviceState(capsman.Id)!.ExtendedProperties["isVirtualMachine"] = "true";
+
+        var trace = svc.TraceTopologyPath("Router-P1-20", "Floor-P1-15", maxPaths: 3);
+        var onlyPath = Assert.Single(trace.Paths);
+        Assert.Equal(["r20", "sw15"], onlyPath.NodeIds);
+        Assert.DoesNotContain(trace.Paths, p => p.NodeIds.Contains(capsman.Id));
+    }
 }

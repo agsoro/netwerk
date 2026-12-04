@@ -2116,7 +2116,7 @@ public sealed partial class DashboardDataService
     }
 
     private static readonly Regex ApHintRegex = new(
-        @"\b(cap|wap|hap|uap|u6|u7|ap\d*|ap-|wifi|wlan|access.?point|zyxel|nwa\d+|wax\d+|wbe\d+|wac\d+|nap\d+|fritz!?repeater)\b",
+        @"\b(cap|capsman|wap|hap|uap|u6|u7|ap\d*|ap-|wifi|wlan|access.?point|zyxel|nwa\d+|wax\d+|wbe\d+|wac\d+|nap\d+|fritz!?repeater)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex WirelessIfRegex = new(
@@ -2290,6 +2290,7 @@ public sealed partial class DashboardDataService
 
         var transitCapableNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var accessPointNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var routerOnStickNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var node in graph.Nodes)
         {
             stateById.TryGetValue(node.Id, out var st);
@@ -2298,14 +2299,20 @@ public sealed partial class DashboardDataService
                 transitCapableNodes.Add(node.Id);
             }
 
-            if (st is not null && IsAccessPointState(st))
+            var isAp = st is not null && IsAccessPointState(st);
+            if (isAp)
             {
                 accessPointNodes.Add(node.Id);
+            }
+
+            if (!isAp && IsL3FirewallOrGateway(node, st))
+            {
+                routerOnStickNodes.Add(node.Id);
             }
         }
 
         var k = Math.Clamp(maxPaths, 1, 5);
-        var rawPaths = FindKShortestPaths(adj, fromNode.Id, toNode.Id, vlanId, k, transitCapableNodes, accessPointNodes);
+        var rawPaths = FindKShortestPaths(adj, fromNode.Id, toNode.Id, vlanId, k, transitCapableNodes, accessPointNodes, routerOnStickNodes);
         if (rawPaths.Count == 0)
         {
             response.PathNodes = [fromNode, toNode];
@@ -2454,6 +2461,13 @@ public sealed partial class DashboardDataService
                 return true;
             }
 
+            // Proxmox VMs are endpoints unless they are dedicated L3 firewalls/gateways (e.g. OPNsense VM).
+            if (string.Equals(state.ExtendedProperties.GetValueOrDefault("isVirtualMachine"), "true", StringComparison.OrdinalIgnoreCase) &&
+                !IsL3FirewallOrGateway(node, state))
+            {
+                return false;
+            }
+
             if (IsInfraDevice(state) || IsRouterOrFirewall(node, state))
             {
                 return true;
@@ -2470,6 +2484,31 @@ public sealed partial class DashboardDataService
                !vp.Equals("host", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool IsL3FirewallOrGateway(TopologyNodeDto? node, DeviceRuntimeState? state)
+    {
+        if (state is not null)
+        {
+            if (state.Device.DriverType.Equals("opnsense-api", StringComparison.OrdinalIgnoreCase) ||
+                state.Device.VendorProfile.Equals("opnsense", StringComparison.OrdinalIgnoreCase) ||
+                state.Device.VendorProfile.Equals("avm-fritzbox", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (state.Device.Tags.Any(t =>
+                    t.Equals("firewall", StringComparison.OrdinalIgnoreCase) ||
+                    t.Equals("gateway", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        var vp = node?.VendorProfile ?? string.Empty;
+        return vp.Equals("opnsense", StringComparison.OrdinalIgnoreCase) ||
+               vp.Equals("avm-fritzbox", StringComparison.OrdinalIgnoreCase) ||
+               vp.Contains("firewall", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static List<List<PathStep>> FindKShortestPaths(
         Dictionary<string, List<PathStep>> adj,
         string startId,
@@ -2477,10 +2516,11 @@ public sealed partial class DashboardDataService
         int? vlanId,
         int k,
         HashSet<string> transitCapableNodes,
-        HashSet<string> accessPointNodes)
+        HashSet<string> accessPointNodes,
+        HashSet<string> routerOnStickNodes)
     {
         var results = new List<List<PathStep>>();
-        var first = RunDijkstra(adj, startId, endId, vlanId, bannedNodes: null, bannedEdges: null, transitCapableNodes, accessPointNodes);
+        var first = RunDijkstra(adj, startId, endId, vlanId, bannedNodes: null, bannedEdges: null, transitCapableNodes, accessPointNodes, routerOnStickNodes);
         if (first is null)
         {
             return results;
@@ -2521,7 +2561,7 @@ public sealed partial class DashboardDataService
                     }
                 }
 
-                var spurPath = RunDijkstra(adj, spurNode, endId, vlanId, bannedNodes, bannedEdges, transitCapableNodes, accessPointNodes);
+                var spurPath = RunDijkstra(adj, spurNode, endId, vlanId, bannedNodes, bannedEdges, transitCapableNodes, accessPointNodes, routerOnStickNodes);
                 if (spurPath is null)
                 {
                     continue;
@@ -2576,7 +2616,8 @@ public sealed partial class DashboardDataService
         HashSet<string>? bannedNodes,
         HashSet<string>? bannedEdges,
         HashSet<string> transitCapableNodes,
-        HashSet<string> accessPointNodes)
+        HashSet<string> accessPointNodes,
+        HashSet<string> routerOnStickNodes)
     {
         var dist = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
         {
@@ -2625,11 +2666,26 @@ public sealed partial class DashboardDataService
                     continue;
                 }
 
-                // Never route transit traffic through regular endpoint hosts/VMs (e.g. a multi-NIC Linux VM).
+                // Never route transit traffic through regular endpoint hosts/VMs (e.g. a multi-NIC Linux VM or CAPsMAN VM).
                 if (!string.Equals(step.ToId, endId, StringComparison.OrdinalIgnoreCase) &&
                     !transitCapableNodes.Contains(step.ToId))
                 {
                     continue;
+                }
+
+                // Never hairpin L2 traffic in and right back out the exact same port (e.g. Capsman ether1 -> ether1)
+                // unless the node is an L3 router-on-a-stick firewall/gateway.
+                if (!string.Equals(current, startId, StringComparison.OrdinalIgnoreCase) &&
+                    prev.TryGetValue(current, out var ingressStep) &&
+                    !routerOnStickNodes.Contains(current))
+                {
+                    var ingressPort = ingressStep.Forward ? ingressStep.Edge.TargetInterface : ingressStep.Edge.SourceInterface;
+                    var egressPort = step.Forward ? step.Edge.SourceInterface : step.Edge.TargetInterface;
+                    if (!string.IsNullOrWhiteSpace(ingressPort) &&
+                        ingressPort.Equals(egressPort, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
                 }
 
                 // Leaf Access Points only connect wireless/client endpoints to their switch uplink;
