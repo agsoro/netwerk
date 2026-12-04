@@ -1232,4 +1232,90 @@ public sealed class DashboardTests : IDisposable
         Assert.Equal([30], hostEdge.Vlans);
         Assert.DoesNotContain(2, hostEdge.Vlans);
     }
+
+    [Fact]
+    public void DashboardDataService_IgnoresVlanSviMndpNeighborMeshAndTracesDirectPhysicalVlanPath()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-svi-mndp.db"), new PassThroughSecretProtector());
+        var swB2 = inv.UpsertDevice(new ManagedDevice { Id = "sw-b2", Name = "Floor-B2-22", Host = "10.192.10.22", VendorProfile = "mikrotik-routeros" });
+        var swP1 = inv.UpsertDevice(new ManagedDevice { Id = "sw-p1", Name = "Floor-P1-15", Host = "10.192.10.15", VendorProfile = "mikrotik-routeros" });
+        var ap32 = inv.UpsertDevice(new ManagedDevice { Id = "ap-32", Name = "AP-32", Host = "10.192.10.32", VendorProfile = "mikrotik-routeros" });
+
+        // Floor-B2-22 has a direct physical SFP+ link to Floor-P1-15 carrying VLAN 40,
+        // PLUS a bogus MNDP sighting of AP-32 over VLAN10-MANAGEMENT.
+        inv.SaveDeviceSnapshot(
+            swB2.Id,
+            [
+                new DeviceInterface { IfIndex = 1, Name = "sfp-sfpplus1", OperStatus = "up", AdminStatus = "up", SpeedMbps = 10000, MediaType = "fiber", TaggedVlans = [10, 40] },
+                new DeviceInterface { IfIndex = 2, Name = "VLAN10-MANAGEMENT", OperStatus = "up", AdminStatus = "up", MediaType = "virtual" }
+            ],
+            [
+                new PortVlanMembership { DeviceId = swB2.Id, DeviceName = swB2.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = swB2.Id, DeviceName = swB2.Name, VlanId = 40, VlanName = "ACCESS", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" }
+            ],
+            [
+                new NeighborLink { LocalDeviceId = swB2.Id, LocalInterface = "sfp-sfpplus1", RemoteSystemName = "Floor-P1-15", RemoteInterface = "sfp-sfpplus2", Protocol = "lldp" },
+                new NeighborLink { LocalDeviceId = swB2.Id, LocalInterface = "VLAN10-MANAGEMENT", RemoteSystemName = "AP-32", RemoteInterface = "VLAN10-MANAGEMENT", Protocol = "mndp" }
+            ]);
+
+        inv.SaveDeviceSnapshot(
+            swP1.Id,
+            [
+                new DeviceInterface { IfIndex = 2, Name = "sfp-sfpplus2", OperStatus = "up", AdminStatus = "up", SpeedMbps = 10000, MediaType = "fiber", TaggedVlans = [10, 40] },
+                new DeviceInterface { IfIndex = 14, Name = "ether14-AP1", OperStatus = "up", AdminStatus = "up", SpeedMbps = 1000, MediaType = "copper", TaggedVlans = [10, 200] }
+            ],
+            [
+                new PortVlanMembership { DeviceId = swP1.Id, DeviceName = swP1.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "sfp-sfpplus2", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = swP1.Id, DeviceName = swP1.Name, VlanId = 40, VlanName = "ACCESS", InterfaceName = "sfp-sfpplus2", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = swP1.Id, DeviceName = swP1.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "ether14-AP1", IsTagged = true, Mode = "trunk" }
+            ],
+            [
+                new NeighborLink { LocalDeviceId = swP1.Id, LocalInterface = "sfp-sfpplus2", RemoteSystemName = "Floor-B2-22", RemoteInterface = "sfp-sfpplus1", Protocol = "lldp" },
+                new NeighborLink { LocalDeviceId = swP1.Id, LocalInterface = "ether14-AP1", RemoteSystemName = "AP-32", RemoteInterface = "ether1", Protocol = "lldp" }
+            ]);
+
+        inv.SaveDeviceSnapshot(
+            ap32.Id,
+            [
+                new DeviceInterface { IfIndex = 1, Name = "ether1", OperStatus = "up", AdminStatus = "up", SpeedMbps = 1000, MediaType = "copper", TaggedVlans = [10, 200] },
+                new DeviceInterface { IfIndex = 2, Name = "VLAN10-MANAGEMENT", OperStatus = "up", AdminStatus = "up", MediaType = "virtual" }
+            ],
+            [
+                new PortVlanMembership { DeviceId = ap32.Id, DeviceName = ap32.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "ether1", IsTagged = true, Mode = "trunk" }
+            ],
+            [
+                new NeighborLink { LocalDeviceId = ap32.Id, LocalInterface = "ether1", RemoteSystemName = "Floor-P1-15", RemoteInterface = "ether14-AP1", Protocol = "lldp" },
+                new NeighborLink { LocalDeviceId = ap32.Id, LocalInterface = "VLAN10-MANAGEMENT", RemoteSystemName = "Floor-B2-22", RemoteInterface = "VLAN10-MANAGEMENT", Protocol = "mndp" }
+            ]);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-svi-mndp.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-svi-mndp.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-svi-mndp.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-svi-mndp.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-svi-mndp.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var topo = svc.GetTopologyGraph();
+        // No bogus VLAN10-MANAGEMENT virtual edge should exist between Floor-B2-22 and AP-32
+        Assert.DoesNotContain(topo.Edges, e =>
+            e.SourceInterface.Equals("VLAN10-MANAGEMENT", StringComparison.OrdinalIgnoreCase) ||
+            e.TargetInterface.Equals("VLAN10-MANAGEMENT", StringComparison.OrdinalIgnoreCase));
+
+        // Tracing Floor-B2-22 -> Floor-P1-15 on VLAN 40 takes the direct 1-hop physical SFP+ trunk
+        var trace = svc.TraceTopologyPath("Floor-B2-22", "Floor-P1-15", vlanId: 40);
+        var best = Assert.Single(trace.Paths);
+        Assert.Equal(["sw-b2", "sw-p1"], best.NodeIds);
+        Assert.Contains(40, best.EndToEndVlans);
+        Assert.False(best.HasVlanMismatch);
+    }
 }

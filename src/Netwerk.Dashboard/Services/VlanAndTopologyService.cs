@@ -616,6 +616,16 @@ public sealed partial class DashboardDataService
                     n.RemoteInterface,
                     n.RemoteMac);
 
+                // Ignore MNDP/LLDP neighbor sightings reported on L3 VLAN SVI or loopback interfaces
+                // (e.g. MikroTik MNDP flooding across VLAN10-MANAGEMENT creates fake virtual mesh edges
+                // between non-adjacent switches/APs). Real physical ports come from LLDP/CDP or FDB.
+                if (!n.Protocol.Equals("proxmox-bridge", StringComparison.OrdinalIgnoreCase) &&
+                    (IsVlanSviOrLoopbackInterface(effectiveLocalIf, nodeById.GetValueOrDefault(st.Device.Id)) ||
+                     IsVlanSviOrLoopbackInterface(effectiveRemoteIf, nodeById.GetValueOrDefault(targetId))))
+                {
+                    continue;
+                }
+
                 var localPortKey = $"{st.Device.Id}:{effectiveLocalIf}";
                 if (!IsWirelessInterfaceName(effectiveLocalIf))
                 {
@@ -1861,6 +1871,38 @@ public sealed partial class DashboardDataService
                 trimmed.Length > 3 && char.IsDigit(trimmed[3]));
     }
 
+    private static bool IsVlanSviOrLoopbackInterface(string? name, TopologyNodeDto? node)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        var trimmed = name.Trim();
+        if (trimmed.Equals("lo", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("lo0", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("loopback", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("vlan", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("svi", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (node is not null)
+        {
+            var port = node.Ports.FirstOrDefault(p => p.Name.Equals(trimmed, StringComparison.OrdinalIgnoreCase));
+            if (port is not null &&
+                string.Equals(port.MediaType, "virtual", StringComparison.OrdinalIgnoreCase) &&
+                !IsBridgeInterfaceName(trimmed) &&
+                !IsVirtualInterfaceName(trimmed))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsLagInterfaceName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name))
@@ -2298,12 +2340,23 @@ public sealed partial class DashboardDataService
             _ => 3.0
         };
 
+        if (string.Equals(e.CableType, "virtual", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(e.Protocol, "proxmox-bridge", StringComparison.OrdinalIgnoreCase))
+        {
+            cost += 200.0;
+        }
+
+        if (e.VlanMismatch)
+        {
+            cost += 25.0;
+        }
+
         if (vlanId.HasValue &&
             !e.Vlans.Contains(vlanId.Value) &&
             !e.SourceVlans.Contains(vlanId.Value) &&
             !e.TargetVlans.Contains(vlanId.Value))
         {
-            cost += 50.0;
+            cost += 500.0;
         }
 
         cost += e.SpeedMbps switch
