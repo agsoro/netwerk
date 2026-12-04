@@ -1318,4 +1318,123 @@ public sealed class DashboardTests : IDisposable
         Assert.Contains(40, best.EndToEndVlans);
         Assert.False(best.HasVlanMismatch);
     }
+
+    [Fact]
+    public void DashboardDataService_FdbConnectsSwitchesDirectlyOverSfpInsteadOfRoutingThroughAccessPoint()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-ap-fdb.db"), new PassThroughSecretProtector());
+        var swB2 = inv.UpsertDevice(new ManagedDevice { Id = "sw-b2", Name = "Floor-B2-22", Host = "10.192.10.22", VendorProfile = "mikrotik-routeros" });
+        var swP1 = inv.UpsertDevice(new ManagedDevice { Id = "sw-p1", Name = "Floor-P1-15", Host = "10.192.10.15", VendorProfile = "mikrotik-routeros" });
+        var ap31 = inv.UpsertDevice(new ManagedDevice { Id = "ap-31", Name = "AP-31", Host = "10.192.10.31", VendorProfile = "mikrotik-routeros" });
+
+        // Switches have NO LLDP entries (only FDB MAC tables), while AP-31 sees both switches' MACs on its wired ether1 uplink.
+        inv.SaveDeviceSnapshot(
+            swB2.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "sfp-sfpplus1", OperStatus = "up", AdminStatus = "up", SpeedMbps = 10000, MacAddress = "AA:BB:CC:00:00:22", MediaType = "fiber", TaggedVlans = [10, 40] }],
+            [new PortVlanMembership { DeviceId = swB2.Id, DeviceName = swB2.Name, VlanId = 40, VlanName = "ACCESS", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" }],
+            [],
+            macTable:
+            [
+                new MacTableEntry { MacAddress = "AA:BB:CC:00:00:15", InterfaceName = "sfp-sfpplus1", VlanId = 10, IsLocal = false },
+                new MacTableEntry { MacAddress = "AA:BB:CC:00:00:31", InterfaceName = "sfp-sfpplus1", VlanId = 10, IsLocal = false }
+            ]);
+
+        inv.SaveDeviceSnapshot(
+            swP1.Id,
+            [
+                new DeviceInterface { IfIndex = 1, Name = "sfp-sfpplus2", OperStatus = "up", AdminStatus = "up", SpeedMbps = 10000, MacAddress = "AA:BB:CC:00:00:15", MediaType = "fiber", TaggedVlans = [10, 40] },
+                new DeviceInterface { IfIndex = 14, Name = "ether14-AP1", OperStatus = "up", AdminStatus = "up", SpeedMbps = 1000, MediaType = "copper", TaggedVlans = [10, 200] }
+            ],
+            [new PortVlanMembership { DeviceId = swP1.Id, DeviceName = swP1.Name, VlanId = 40, VlanName = "ACCESS", InterfaceName = "sfp-sfpplus2", IsTagged = true, Mode = "trunk" }],
+            [],
+            macTable:
+            [
+                new MacTableEntry { MacAddress = "AA:BB:CC:00:00:22", InterfaceName = "sfp-sfpplus2", VlanId = 10, IsLocal = false },
+                new MacTableEntry { MacAddress = "AA:BB:CC:00:00:31", InterfaceName = "ether14-AP1", VlanId = 10, IsLocal = false }
+            ]);
+
+        inv.SaveDeviceSnapshot(
+            ap31.Id,
+            [
+                new DeviceInterface { IfIndex = 1, Name = "ether1", OperStatus = "up", AdminStatus = "up", SpeedMbps = 1000, MacAddress = "AA:BB:CC:00:00:31", MediaType = "copper" },
+                new DeviceInterface { IfIndex = 2, Name = "wifi1", OperStatus = "up", AdminStatus = "up", MediaType = "wireless" }
+            ],
+            [],
+            [],
+            macTable:
+            [
+                new MacTableEntry { MacAddress = "AA:BB:CC:00:00:22", InterfaceName = "ether1", VlanId = 10, IsLocal = false },
+                new MacTableEntry { MacAddress = "AA:BB:CC:00:00:15", InterfaceName = "ether1", VlanId = 10, IsLocal = false }
+            ]);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-ap-fdb.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-ap-fdb.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-ap-fdb.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-ap-fdb.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-ap-fdb.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var topo = svc.GetTopologyGraph();
+
+        // Floor-B2-22 and Floor-P1-15 MUST be directly linked via their real SFP+ fiber ports (NOT via AP-31!)
+        var directEdge = Assert.Single(topo.Edges, e =>
+            (e.Source == swB2.Id && e.Target == swP1.Id) ||
+            (e.Source == swP1.Id && e.Target == swB2.Id));
+        Assert.Equal("fiber", directEdge.CableType);
+        Assert.Contains(40, directEdge.Vlans);
+        var directEps = new[] { $"{directEdge.Source}:{directEdge.SourceInterface}", $"{directEdge.Target}:{directEdge.TargetInterface}" };
+        Assert.Contains("sw-b2:sfp-sfpplus1", directEps);
+        Assert.Contains("sw-p1:sfp-sfpplus2", directEps);
+
+        // AP-31 must NOT have an FDB edge claiming Floor-B2-22
+        Assert.DoesNotContain(topo.Edges, e =>
+            (e.Source == ap31.Id && e.Target == swB2.Id) ||
+            (e.Source == swB2.Id && e.Target == ap31.Id));
+    }
+
+    [Fact]
+    public void DashboardDataService_NeverUsesRegularVmOrHostAsIntermediateTransitHop()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-vm-transit.db"), new PassThroughSecretProtector());
+        var swB2 = inv.UpsertDevice(new ManagedDevice { Id = "sw-b2", Name = "Floor-B2-22", Host = "10.192.10.22", VendorProfile = "mikrotik-routeros" });
+        var swP1 = inv.UpsertDevice(new ManagedDevice { Id = "sw-p1", Name = "Floor-P1-15", Host = "10.192.10.15", VendorProfile = "mikrotik-routeros" });
+        var vmTool2 = inv.UpsertDevice(new ManagedDevice { Id = "vm-tool2", Name = "tool2.lalatec", Host = "10.192.30.53", DriverType = "ping", VendorProfile = "generic-posix" });
+
+        // Even if manual/dual-homed links connect a regular VM to both switches, path tracing MUST NOT transit through the VM.
+        inv.AddManualTopologyLink(new ManualTopologyLink { SourceDeviceId = swB2.Id, SourceInterface = "sfp-sfpplus1", TargetDeviceId = vmTool2.Id, TargetInterface = "net0" });
+        inv.AddManualTopologyLink(new ManualTopologyLink { SourceDeviceId = vmTool2.Id, SourceInterface = "net1", TargetDeviceId = swP1.Id, TargetInterface = "sfp-sfpplus1" });
+        inv.AddManualTopologyLink(new ManualTopologyLink { SourceDeviceId = swB2.Id, SourceInterface = "sfp-sfpplus2", TargetDeviceId = swP1.Id, TargetInterface = "sfp-sfpplus2" });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-vm-transit.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-vm-transit.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-vm-transit.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-vm-transit.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-vm-transit.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var trace = svc.TraceTopologyPath("Floor-B2-22", "Floor-P1-15", maxPaths: 3);
+        var onlyPath = Assert.Single(trace.Paths);
+        Assert.Equal(["sw-b2", "sw-p1"], onlyPath.NodeIds);
+        Assert.DoesNotContain(trace.Paths, p => p.NodeIds.Contains(vmTool2.Id));
+    }
 }

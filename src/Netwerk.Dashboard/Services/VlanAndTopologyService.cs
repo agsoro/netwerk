@@ -838,6 +838,8 @@ public sealed partial class DashboardDataService
             })
             .ToList();
 
+        var fdbPlacedNonInfraHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var (mac, sightings) in orderedKnownSightings)
         {
             var normMac = mac.ToUpperInvariant();
@@ -853,6 +855,14 @@ public sealed partial class DashboardDataService
             }
 
             var targetIsInfra = stateById.TryGetValue(existingNodeId, out var targetState) && IsInfraDevice(targetState);
+            var targetIsAp = targetState is not null && IsAccessPointState(targetState);
+
+            // Multi-NIC regular hosts/VMs (e.g. a VM with net0..net9) must not be attached to multiple switches
+            // via FDB, which would turn an endpoint VM into a fake transit bridge between switches.
+            if (!targetIsInfra && fdbPlacedNonInfraHosts.Contains(existingNodeId))
+            {
+                continue;
+            }
 
             // Proxmox VMs/LXCs already wired to their parent hypervisor via proxmox-bridge should not
             // receive duplicate upstream switch FDB links (which bypass the hypervisor and inherit switch trunk VLANs).
@@ -868,9 +878,14 @@ public sealed partial class DashboardDataService
             var best = sightings
                 .Where(s => !string.Equals(s.Device.Device.Id, existingNodeId, StringComparison.OrdinalIgnoreCase))
                 .Where(s => !linkedDevicePairs.Contains(PairKey(s.Device.Device.Id, existingNodeId)))
+                // An AP's wired uplink port (e.g. cAP ax ether1) faces upstream toward the switch/LAN, never downstream.
+                .Where(s => !IsApWiredUplinkSighting(s.Device, s.Entry.InterfaceName))
+                // Leaf Access Points must never be chosen as an FDB transit parent for switches/routers/firewalls.
+                .Where(s => !(targetIsInfra && !targetIsAp && IsAccessPointState(s.Device)))
                 .OrderBy(s => uplinkPorts.Contains($"{s.Device.Device.Id}:{s.Entry.InterfaceName}") ? 1 : 0)
-                .ThenByDescending(s => IsWirelessInterfaceName(s.Entry.InterfaceName) || IsAccessPointState(s.Device))
+                .ThenByDescending(s => !targetIsInfra && (IsWirelessInterfaceName(s.Entry.InterfaceName) || IsAccessPointState(s.Device)))
                 .ThenBy(s => portMacCounts.GetValueOrDefault($"{s.Device.Device.Id}:{s.Entry.InterfaceName}", int.MaxValue))
+                .ThenByDescending(s => targetIsInfra && IsFiberInterfaceName(s.Entry.InterfaceName))
                 .FirstOrDefault();
 
             if (best.Device is null)
@@ -892,6 +907,10 @@ public sealed partial class DashboardDataService
                 if (edgeSet.Add(apKey))
                 {
                     linkedDevicePairs.Add(PairKey(leafAp.Device.Id, existingNodeId));
+                    if (!targetIsInfra)
+                    {
+                        fdbPlacedNonInfraHosts.Add(existingNodeId);
+                    }
                     graph.Edges.Add(BuildEdge(
                         apKey,
                         leafAp.Device.Id,
@@ -911,10 +930,37 @@ public sealed partial class DashboardDataService
             if (edgeSet.Add(key))
             {
                 linkedDevicePairs.Add(PairKey(best.Device.Device.Id, existingNodeId));
+                if (!targetIsInfra)
+                {
+                    fdbPlacedNonInfraHosts.Add(existingNodeId);
+                }
                 if (targetIsInfra && !IsWirelessInterfaceName(best.Entry.InterfaceName))
                 {
                     uplinkPorts.Add(bestPortKey);
                     RecordPortPeer(bestPortKey, existingNodeId);
+                }
+
+                // For switch-to-switch FDB fallback links, resolve the peer's real port from its own MAC table
+                // (e.g. sfp-sfpplus1) instead of creating a synthetic "uplink" port.
+                var resolvedTargetIf = targetIsInfra ? "uplink" : "nic";
+                if (targetIsInfra && targetState is not null && nodeById.TryGetValue(best.Device.Device.Id, out var srcNodeForFdb))
+                {
+                    var srcMacs = new HashSet<string>(srcNodeForFdb.MacAddresses, StringComparer.OrdinalIgnoreCase);
+                    var peerFdbMatch = targetState.MacTable
+                        .Where(m => !m.IsLocal && !IsBridgeInterfaceName(m.InterfaceName) && srcMacs.Contains(m.MacAddress))
+                        .OrderBy(m => portMacCounts.GetValueOrDefault($"{targetState.Device.Id}:{m.InterfaceName}", int.MaxValue))
+                        .ThenByDescending(m => IsFiberInterfaceName(m.InterfaceName))
+                        .FirstOrDefault();
+                    if (peerFdbMatch is not null)
+                    {
+                        resolvedTargetIf = peerFdbMatch.InterfaceName;
+                        var peerPortKey = $"{existingNodeId}:{resolvedTargetIf}";
+                        if (!IsWirelessInterfaceName(resolvedTargetIf))
+                        {
+                            uplinkPorts.Add(peerPortKey);
+                            RecordPortPeer(peerPortKey, best.Device.Device.Id);
+                        }
+                    }
                 }
 
                 graph.Edges.Add(BuildEdge(
@@ -922,7 +968,7 @@ public sealed partial class DashboardDataService
                     best.Device.Device.Id,
                     best.Entry.InterfaceName,
                     existingNodeId,
-                    targetIsInfra ? "uplink" : "nic",
+                    resolvedTargetIf,
                     "fdb",
                     label: null,
                     nodeById,
@@ -943,6 +989,7 @@ public sealed partial class DashboardDataService
 
             var accessCandidates = sightings
                 .Where(s => !uplinkPorts.Contains($"{s.Device.Device.Id}:{s.Entry.InterfaceName}"))
+                .Where(s => !IsApWiredUplinkSighting(s.Device, s.Entry.InterfaceName))
                 .Where(s =>
                     IsWirelessInterfaceName(s.Entry.InterfaceName) ||
                     IsAccessPointState(s.Device) ||
@@ -2107,6 +2154,11 @@ public sealed partial class DashboardDataService
         return ApHintRegex.IsMatch(haystack);
     }
 
+    private static bool IsApWiredUplinkSighting(DeviceRuntimeState device, string interfaceName) =>
+        IsAccessPointState(device) &&
+        !IsWirelessInterfaceName(interfaceName) &&
+        device.Interfaces.Any(i => IsWirelessInterfaceName(i.Name));
+
     private static bool IsInfraDevice(DeviceRuntimeState st)
     {
         if (IsAccessPointState(st))
@@ -2236,8 +2288,24 @@ public sealed partial class DashboardDataService
             revList.Add(new PathStep(edge.Target, edge.Source, edge, Forward: false));
         }
 
+        var transitCapableNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var accessPointNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var node in graph.Nodes)
+        {
+            stateById.TryGetValue(node.Id, out var st);
+            if (IsTransitCapableNode(node, st))
+            {
+                transitCapableNodes.Add(node.Id);
+            }
+
+            if (st is not null && IsAccessPointState(st))
+            {
+                accessPointNodes.Add(node.Id);
+            }
+        }
+
         var k = Math.Clamp(maxPaths, 1, 5);
-        var rawPaths = FindKShortestPaths(adj, fromNode.Id, toNode.Id, vlanId, k);
+        var rawPaths = FindKShortestPaths(adj, fromNode.Id, toNode.Id, vlanId, k, transitCapableNodes, accessPointNodes);
         if (rawPaths.Count == 0)
         {
             response.PathNodes = [fromNode, toNode];
@@ -2370,15 +2438,49 @@ public sealed partial class DashboardDataService
         return cost;
     }
 
+    private static bool IsTransitCapableNode(TopologyNodeDto? node, DeviceRuntimeState? state)
+    {
+        if (node is null || !node.IsManaged)
+        {
+            return false;
+        }
+
+        if (state is not null)
+        {
+            if (state.ProxmoxGuests.Count > 0 ||
+                state.Device.DriverType.Equals("proxmox-api", StringComparison.OrdinalIgnoreCase) ||
+                state.Device.VendorProfile.Equals("proxmox", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (IsInfraDevice(state) || IsRouterOrFirewall(node, state))
+            {
+                return true;
+            }
+
+            // Regular hosts and non-router VMs are endpoints, never intermediate transit hops.
+            return false;
+        }
+
+        var vp = node.VendorProfile?.Trim() ?? string.Empty;
+        return !string.IsNullOrEmpty(vp) &&
+               !vp.Equals("generic-posix", StringComparison.OrdinalIgnoreCase) &&
+               !vp.Equals("generic", StringComparison.OrdinalIgnoreCase) &&
+               !vp.Equals("host", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static List<List<PathStep>> FindKShortestPaths(
         Dictionary<string, List<PathStep>> adj,
         string startId,
         string endId,
         int? vlanId,
-        int k)
+        int k,
+        HashSet<string> transitCapableNodes,
+        HashSet<string> accessPointNodes)
     {
         var results = new List<List<PathStep>>();
-        var first = RunDijkstra(adj, startId, endId, vlanId, bannedNodes: null, bannedEdges: null);
+        var first = RunDijkstra(adj, startId, endId, vlanId, bannedNodes: null, bannedEdges: null, transitCapableNodes, accessPointNodes);
         if (first is null)
         {
             return results;
@@ -2419,7 +2521,7 @@ public sealed partial class DashboardDataService
                     }
                 }
 
-                var spurPath = RunDijkstra(adj, spurNode, endId, vlanId, bannedNodes, bannedEdges);
+                var spurPath = RunDijkstra(adj, spurNode, endId, vlanId, bannedNodes, bannedEdges, transitCapableNodes, accessPointNodes);
                 if (spurPath is null)
                 {
                     continue;
@@ -2472,7 +2574,9 @@ public sealed partial class DashboardDataService
         string endId,
         int? vlanId,
         HashSet<string>? bannedNodes,
-        HashSet<string>? bannedEdges)
+        HashSet<string>? bannedEdges,
+        HashSet<string> transitCapableNodes,
+        HashSet<string> accessPointNodes)
     {
         var dist = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
         {
@@ -2519,6 +2623,28 @@ public sealed partial class DashboardDataService
                 if (bannedNodes is not null && bannedNodes.Contains(step.ToId))
                 {
                     continue;
+                }
+
+                // Never route transit traffic through regular endpoint hosts/VMs (e.g. a multi-NIC Linux VM).
+                if (!string.Equals(step.ToId, endId, StringComparison.OrdinalIgnoreCase) &&
+                    !transitCapableNodes.Contains(step.ToId))
+                {
+                    continue;
+                }
+
+                // Leaf Access Points only connect wireless/client endpoints to their switch uplink;
+                // never transit wired switch-to-switch traffic through an AP.
+                if (accessPointNodes.Contains(current) &&
+                    !string.Equals(current, startId, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(step.ToId, endId, StringComparison.OrdinalIgnoreCase))
+                {
+                    var ingressIsWireless = prev.TryGetValue(current, out var inStep) &&
+                                            string.Equals(inStep.Edge.CableType, "wireless", StringComparison.OrdinalIgnoreCase);
+                    var egressIsWireless = string.Equals(step.Edge.CableType, "wireless", StringComparison.OrdinalIgnoreCase);
+                    if (!ingressIsWireless && !egressIsWireless)
+                    {
+                        continue;
+                    }
                 }
 
                 var nextDist = curDist + ComputeStepCost(step, vlanId);
