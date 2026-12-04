@@ -513,6 +513,9 @@ public sealed partial class DashboardDataService
         static string PairKey(string a, string b) =>
             string.Compare(a, b, StringComparison.OrdinalIgnoreCase) <= 0 ? $"{a}<->{b}" : $"{b}<->{a}";
 
+        var neighborObservations = new List<ResolvedNeighborObservation>();
+        var seenObservations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var st in states)
         {
             foreach (var n in st.Neighbors)
@@ -607,6 +610,12 @@ public sealed partial class DashboardDataService
                     }
                 }
 
+                var effectiveRemoteIf = ResolveRemoteInterfaceName(
+                    nodeById.GetValueOrDefault(targetId),
+                    stateById.GetValueOrDefault(targetId),
+                    n.RemoteInterface,
+                    n.RemoteMac);
+
                 var localPortKey = $"{st.Device.Id}:{effectiveLocalIf}";
                 if (!IsWirelessInterfaceName(effectiveLocalIf))
                 {
@@ -617,10 +626,10 @@ public sealed partial class DashboardDataService
                 if (nodeById.TryGetValue(targetId, out var tgt) && tgt.IsManaged)
                 {
                     linkedDevicePairs.Add(PairKey(st.Device.Id, targetId));
-                    if (!string.IsNullOrWhiteSpace(n.RemoteInterface) && !n.RemoteInterface.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrWhiteSpace(effectiveRemoteIf) && !effectiveRemoteIf.Equals("unknown", StringComparison.OrdinalIgnoreCase))
                     {
-                        var remotePortKey = $"{targetId}:{n.RemoteInterface}";
-                        if (!IsWirelessInterfaceName(n.RemoteInterface))
+                        var remotePortKey = $"{targetId}:{effectiveRemoteIf}";
+                        if (!IsWirelessInterfaceName(effectiveRemoteIf))
                         {
                             uplinkPorts.Add(remotePortKey);
                         }
@@ -629,25 +638,127 @@ public sealed partial class DashboardDataService
                     }
                 }
 
-                var endpointA = $"{st.Device.Id}:{effectiveLocalIf}";
-                var endpointB = $"{targetId}:{n.RemoteInterface}";
-                var key = string.Compare(endpointA, endpointB, StringComparison.OrdinalIgnoreCase) <= 0
-                    ? $"{endpointA}<->{endpointB}"
-                    : $"{endpointB}<->{endpointA}";
-
-                if (edgeSet.Add(key))
+                var obsKey = $"{st.Device.Id}:{effectiveLocalIf}->{targetId}";
+                if (seenObservations.Add(obsKey))
                 {
-                    var edge = BuildEdge(
-                        key,
+                    neighborObservations.Add(new ResolvedNeighborObservation(
                         st.Device.Id,
                         effectiveLocalIf,
                         targetId,
-                        n.RemoteInterface,
+                        effectiveRemoteIf,
                         n.Protocol,
+                        n.VlanId));
+                }
+            }
+        }
+
+        // Correlate and merge reciprocal A->B and B->A neighbor observations into a single undirected edge
+        // so mismatched LLDP/MNDP remote interface strings never produce duplicate parallel links.
+        foreach (var pairGroup in neighborObservations.GroupBy(o => PairKey(o.SourceId, o.TargetId), StringComparer.OrdinalIgnoreCase))
+        {
+            var endpoints = pairGroup.Key.Split("<->");
+            var devA = endpoints[0];
+            var aToB = pairGroup.Where(o => o.SourceId.Equals(devA, StringComparison.OrdinalIgnoreCase)).ToList();
+            var bToA = pairGroup.Where(o => !o.SourceId.Equals(devA, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            var usedA = new bool[aToB.Count];
+            var usedB = new bool[bToA.Count];
+
+            void EmitMergedEdge(ResolvedNeighborObservation a, ResolvedNeighborObservation b)
+            {
+                var proto = PickPreferredProtocol(a.Protocol, b.Protocol);
+                var epA = $"{a.SourceId}:{a.LocalInterface}";
+                var epB = $"{b.SourceId}:{b.LocalInterface}";
+                var key = string.Compare(epA, epB, StringComparison.OrdinalIgnoreCase) <= 0
+                    ? $"{epA}<->{epB}"
+                    : $"{epB}<->{epA}";
+
+                if (edgeSet.Add(key))
+                {
+                    graph.Edges.Add(BuildEdge(
+                        key,
+                        a.SourceId,
+                        a.LocalInterface,
+                        b.SourceId,
+                        b.LocalInterface,
+                        proto,
                         label: null,
                         nodeById,
-                        n.VlanId);
-                    graph.Edges.Add(edge);
+                        a.VlanId ?? b.VlanId));
+                }
+            }
+
+            // Pass 1: exact bidirectional port match
+            for (var i = 0; i < aToB.Count; i++)
+            {
+                if (usedA[i]) continue;
+                for (var j = 0; j < bToA.Count; j++)
+                {
+                    if (usedB[j]) continue;
+                    if (aToB[i].RemoteInterface.Equals(bToA[j].LocalInterface, StringComparison.OrdinalIgnoreCase) &&
+                        bToA[j].RemoteInterface.Equals(aToB[i].LocalInterface, StringComparison.OrdinalIgnoreCase))
+                    {
+                        usedA[i] = true;
+                        usedB[j] = true;
+                        EmitMergedEdge(aToB[i], bToA[j]);
+                        break;
+                    }
+                }
+            }
+
+            // Pass 2: one-sided port match (one side resolved peer port, the other sent bridge/MAC/unknown)
+            for (var i = 0; i < aToB.Count; i++)
+            {
+                if (usedA[i]) continue;
+                for (var j = 0; j < bToA.Count; j++)
+                {
+                    if (usedB[j]) continue;
+                    if (aToB[i].RemoteInterface.Equals(bToA[j].LocalInterface, StringComparison.OrdinalIgnoreCase) ||
+                        bToA[j].RemoteInterface.Equals(aToB[i].LocalInterface, StringComparison.OrdinalIgnoreCase))
+                    {
+                        usedA[i] = true;
+                        usedB[j] = true;
+                        EmitMergedEdge(aToB[i], bToA[j]);
+                        break;
+                    }
+                }
+            }
+
+            // Pass 3: pair remaining reciprocal halves 1-to-1 using both sides' authoritative LocalInterface
+            for (var i = 0; i < aToB.Count; i++)
+            {
+                if (usedA[i]) continue;
+                for (var j = 0; j < bToA.Count; j++)
+                {
+                    if (usedB[j]) continue;
+                    usedA[i] = true;
+                    usedB[j] = true;
+                    EmitMergedEdge(aToB[i], bToA[j]);
+                    break;
+                }
+            }
+
+            // Pass 4: emit any remaining one-sided observations
+            foreach (var obs in aToB.Where((_, idx) => !usedA[idx]).Concat(bToA.Where((_, idx) => !usedB[idx])))
+            {
+                var epA = $"{obs.SourceId}:{obs.LocalInterface}";
+                var epB = $"{obs.TargetId}:{obs.RemoteInterface}";
+                var key = string.Compare(epA, epB, StringComparison.OrdinalIgnoreCase) <= 0
+                    ? $"{epA}<->{epB}"
+                    : $"{epB}<->{epA}";
+
+                if (edgeSet.Add(key))
+                {
+                    graph.Edges.Add(BuildEdge(
+                        key,
+                        obs.SourceId,
+                        obs.LocalInterface,
+                        obs.TargetId,
+                        obs.RemoteInterface,
+                        obs.Protocol,
+                        label: null,
+                        nodeById,
+                        obs.VlanId));
                 }
             }
         }
@@ -1757,6 +1868,101 @@ public sealed partial class DashboardDataService
                name.Contains("fiber", StringComparison.OrdinalIgnoreCase) ||
                name.Contains("fibre", StringComparison.OrdinalIgnoreCase) ||
                name.Contains("xfp", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed record ResolvedNeighborObservation(
+        string SourceId,
+        string LocalInterface,
+        string TargetId,
+        string RemoteInterface,
+        string Protocol,
+        int? VlanId);
+
+    private static string PickPreferredProtocol(string a, string b)
+    {
+        static int Rank(string proto) => proto.ToLowerInvariant() switch
+        {
+            "lldp" => 0,
+            "cdp" => 1,
+            "mndp" => 2,
+            "proxmox-bridge" => 3,
+            _ => 4
+        };
+
+        return Rank(a) <= Rank(b) ? a : b;
+    }
+
+    private static string ResolveRemoteInterfaceName(
+        TopologyNodeDto? targetNode,
+        DeviceRuntimeState? targetState,
+        string? rawRemoteInterface,
+        string? remoteMac)
+    {
+        var raw = (rawRemoteInterface ?? string.Empty).Trim();
+        if (targetNode is null || targetNode.Ports.Count == 0)
+        {
+            return string.IsNullOrWhiteSpace(raw) ? "unknown" : raw;
+        }
+
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            var exact = targetNode.Ports.FirstOrDefault(p => p.Name.Equals(raw, StringComparison.OrdinalIgnoreCase));
+            if (exact is not null)
+            {
+                return exact.Name;
+            }
+
+            // Handle MikroTik/bridge-prefixed format like "bridge/sfp-sfpplus1" or "bridge1,ether2"
+            var sepIdx = raw.LastIndexOfAny(['/', ',']);
+            if (sepIdx >= 0 && sepIdx < raw.Length - 1)
+            {
+                var suffix = raw[(sepIdx + 1)..].Trim();
+                var suffixMatch = targetNode.Ports.FirstOrDefault(p => p.Name.Equals(suffix, StringComparison.OrdinalIgnoreCase));
+                if (suffixMatch is not null)
+                {
+                    return suffixMatch.Name;
+                }
+            }
+
+            // Handle MAC address reported as LLDP PortId
+            var normRawMac = raw.Replace('-', ':');
+            if (normRawMac.Length == 17 && normRawMac.Count(c => c == ':') == 5 && targetState is not null)
+            {
+                var macMatch = targetState.Interfaces.FirstOrDefault(i =>
+                    !IsBridgeInterfaceName(i.Name) &&
+                    string.Equals(i.MacAddress?.Replace('-', ':'), normRawMac, StringComparison.OrdinalIgnoreCase));
+                if (macMatch is not null)
+                {
+                    return macMatch.Name;
+                }
+            }
+
+            // Handle numeric SNMP ifIndex reported as LLDP PortId
+            if (int.TryParse(raw, out var ifIndex) && targetState is not null)
+            {
+                var byIdx = targetState.Interfaces.FirstOrDefault(i => i.IfIndex == ifIndex);
+                if (byIdx is not null)
+                {
+                    return byIdx.Name;
+                }
+            }
+        }
+
+        // Fallback: match NeighborLink.RemoteMac against a unique non-bridge interface MAC on target
+        if (!string.IsNullOrWhiteSpace(remoteMac) && targetState is not null)
+        {
+            var normMac = remoteMac.Replace('-', ':');
+            var macMatches = targetState.Interfaces
+                .Where(i => !IsBridgeInterfaceName(i.Name) &&
+                            string.Equals(i.MacAddress?.Replace('-', ':'), normMac, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (macMatches.Count == 1)
+            {
+                return macMatches[0].Name;
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(raw) ? "unknown" : raw;
     }
 
     private static TopologyPortDto? FindOrCreatePort(TopologyNodeDto? node, string interfaceName)

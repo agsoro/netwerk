@@ -1096,4 +1096,65 @@ public sealed class DashboardTests : IDisposable
         Assert.False(svc.IsAuthBlocked(compositeSwitch.Id));
         Assert.True(svc.ShouldPollDevice(sshHost, now.AddMinutes(6)));
     }
+
+    [Fact]
+    public void DashboardDataService_MergesReciprocalABAndBANeighborEdgesEvenWithMismatchedRemoteInterfaceNames()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-dedupe-ab.db"), new PassThroughSecretProtector());
+        var router = inv.UpsertDevice(new ManagedDevice { Id = "r20", Name = "Router-P1-20", Host = "10.192.10.20" });
+        var floor = inv.UpsertDevice(new ManagedDevice { Id = "sw25", Name = "Floor-P2-25", Host = "10.192.10.25" });
+
+        // Router reports Floor with a non-matching remote interface ("g24" / "unknown"),
+        // while Floor reports Router with a bridge-prefixed remote interface ("bridge/sfp-sfpplus1").
+        inv.SaveDeviceSnapshot(
+            router.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "sfp-sfpplus1", OperStatus = "up", AdminStatus = "up", TaggedVlans = [10, 20, 30] }],
+            [
+                new PortVlanMembership { DeviceId = router.Id, DeviceName = router.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = router.Id, DeviceName = router.Name, VlanId = 20, VlanName = "LAN", InterfaceName = "sfp-sfpplus1", IsTagged = true, Mode = "trunk" }
+            ],
+            [
+                new NeighborLink { LocalDeviceId = router.Id, LocalInterface = "sfp-sfpplus1", RemoteSystemName = "Floor-P2-25", RemoteAddress = "10.192.10.25", RemoteInterface = "g24", Protocol = "lldp" }
+            ]);
+
+        inv.SaveDeviceSnapshot(
+            floor.Id,
+            [new DeviceInterface { IfIndex = 24, Name = "ether24", OperStatus = "up", AdminStatus = "up", TaggedVlans = [10, 40] }],
+            [
+                new PortVlanMembership { DeviceId = floor.Id, DeviceName = floor.Name, VlanId = 10, VlanName = "MGMT", InterfaceName = "ether24", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = floor.Id, DeviceName = floor.Name, VlanId = 40, VlanName = "GUEST", InterfaceName = "ether24", IsTagged = true, Mode = "trunk" }
+            ],
+            [
+                new NeighborLink { LocalDeviceId = floor.Id, LocalInterface = "ether24", RemoteSystemName = "Router-P1-20", RemoteAddress = "10.192.10.20", RemoteInterface = "bridge/sfp-sfpplus1", Protocol = "mndp" }
+            ]);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-dedupe-ab.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-dedupe-ab.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-dedupe-ab.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-dedupe-ab.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-dedupe-ab.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var topo = svc.GetTopologyGraph();
+        var edge = Assert.Single(topo.Edges);
+        Assert.Equal("lldp", edge.Protocol);
+        Assert.Contains(10, edge.Vlans);
+        Assert.Contains(20, edge.Vlans);
+        Assert.Contains(40, edge.Vlans);
+
+        // Both ends should resolve to the real authoritative interfaces (not "g24" or "bridge/sfp-sfpplus1")
+        var endpoints = new[] { $"{edge.Source}:{edge.SourceInterface}", $"{edge.Target}:{edge.TargetInterface}" };
+        Assert.Contains("r20:sfp-sfpplus1", endpoints);
+        Assert.Contains("sw25:ether24", endpoints);
+    }
 }
