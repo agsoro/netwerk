@@ -2173,6 +2173,14 @@ public sealed partial class DashboardDataService
             return true;
         }
 
+        // Multi-NIC regular Proxmox VMs/LXCs (e.g. a VM with net0..net9 across multiple VLANs)
+        // are endpoint hosts, not network switches/routers, unless they have an infra profile/tag or FDB MAC table.
+        if (string.Equals(st.ExtendedProperties.GetValueOrDefault("isVirtualMachine"), "true", StringComparison.OrdinalIgnoreCase) ||
+            st.Device.Tags.Contains("proxmox-vm", StringComparer.OrdinalIgnoreCase))
+        {
+            return st.MacTable.Count > 0;
+        }
+
         return st.MacTable.Count > 0 || st.Interfaces.Count > 1;
     }
 

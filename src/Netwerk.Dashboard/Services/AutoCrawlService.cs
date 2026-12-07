@@ -39,11 +39,46 @@ public sealed partial class DashboardDataService
                 : (creds.FirstOrDefault(c => !string.IsNullOrWhiteSpace(c.SnmpCommunity))?.SnmpCommunity ?? "public");
 
             var existingDevices = _inventory.GetDevices();
+            var deviceStates = GetDeviceStates();
             var knownHostIps = existingDevices
                 .Select(d => d.Host)
-                .Concat(GetDeviceStates().SelectMany(s => s.IpAddresses.Select(ip => ip.IpAddress)))
+                .Concat(deviceStates.SelectMany(s => s.IpAddresses.Select(ip => ip.IpAddress)))
+                .Concat(deviceStates.SelectMany(s => s.ProxmoxGuests.SelectMany(g => g.IpAddresses)))
                 .Where(ip => !string.IsNullOrWhiteSpace(ip))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            // Also treat any fleet ARP/DHCP IP belonging to a known Proxmox guest MAC as already managed
+            // so multi-VLAN VMs are not re-added as separate ping hosts during subnet crawls.
+            var proxmoxGuestMacs = deviceStates
+                .SelectMany(s => s.ProxmoxGuests)
+                .SelectMany(g => g.MacAddresses)
+                .Where(m => !string.IsNullOrWhiteSpace(m))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (proxmoxGuestMacs.Count > 0)
+            {
+                foreach (var st in deviceStates)
+                {
+                    foreach (var arp in st.ArpTable)
+                    {
+                        if (!string.IsNullOrWhiteSpace(arp.IpAddress) &&
+                            !string.IsNullOrWhiteSpace(arp.MacAddress) &&
+                            proxmoxGuestMacs.Contains(arp.MacAddress))
+                        {
+                            knownHostIps.Add(arp.IpAddress);
+                        }
+                    }
+
+                    foreach (var dhcp in st.DhcpHosts)
+                    {
+                        if (!string.IsNullOrWhiteSpace(dhcp.IpAddress) &&
+                            !string.IsNullOrWhiteSpace(dhcp.MacAddress) &&
+                            proxmoxGuestMacs.Contains(dhcp.MacAddress))
+                        {
+                            knownHostIps.Add(dhcp.IpAddress);
+                        }
+                    }
+                }
+            }
 
             var newlyAddedIds = new List<string>();
 

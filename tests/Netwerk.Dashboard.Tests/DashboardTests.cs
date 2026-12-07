@@ -1537,4 +1537,186 @@ public sealed class DashboardTests : IDisposable
         var path30 = Assert.Single(trace30.Paths);
         Assert.True(path30.HasVlanMismatch);
     }
+
+    [Fact]
+    public void ProxmoxMultiVlanVm_DeduplicatesDuplicateHostsAndDoesNotInheritSwitchTrunkVlans()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-pve-multivlan.db"), new PassThroughSecretProtector());
+        var pve = inv.UpsertDevice(new ManagedDevice
+        {
+            Id = "pve-main",
+            Name = "proxmox-10.192.10.10",
+            Host = "10.192.10.10",
+            Site = "proxmox-10.192.10.10",
+            DriverType = "proxmox-api",
+            VendorProfile = "proxmox",
+            Tags = ["proxmox"]
+        });
+
+        var sw = inv.UpsertDevice(new ManagedDevice
+        {
+            Id = "sw-floor",
+            Name = "Floor-P1-15",
+            Host = "10.192.10.15",
+            Site = "auto-discovered",
+            DriverType = "snmp+ssh",
+            VendorProfile = "mikrotik-routeros",
+            Tags = ["switch", "mikrotik"]
+        });
+
+        // Simulate 6 duplicate auto-crawled ping devices created across 6 VLANs for the same VM "tool2"
+        var dupIps = new[]
+        {
+            ("dup-v10", "tool2", "10.192.10.233"),
+            ("dup-v20", "tool2", "10.192.20.239"),
+            ("dup-v30", "tool2.lalatec", "10.192.30.53"),
+            ("dup-v40", "tool2", "10.192.40.233"),
+            ("dup-v50", "tool2", "10.192.50.222"),
+            ("dup-v60", "tool2", "10.192.60.225")
+        };
+        foreach (var (id, name, ip) in dupIps)
+        {
+            inv.UpsertDevice(new ManagedDevice
+            {
+                Id = id,
+                Name = name,
+                Host = ip,
+                Site = "proxmox-10.192.10.10",
+                DriverType = "ping",
+                VendorProfile = "generic-posix",
+                Tags = ["auto-crawled"]
+            });
+        }
+
+        inv.SaveDeviceSnapshot(
+            pve.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "vmbr0", OperStatus = "up", AdminStatus = "up" }],
+            [],
+            []);
+
+        inv.SaveDeviceSnapshot(
+            sw.Id,
+            [new DeviceInterface { IfIndex = 1, Name = "sfp-sfpplus1-Router-P1-20", OperStatus = "up", AdminStatus = "up", TaggedVlans = [10, 20, 30, 40, 50, 60, 1132] }],
+            [
+                new PortVlanMembership { DeviceId = sw.Id, DeviceName = sw.Name, VlanId = 10, VlanName = "V10", InterfaceName = "sfp-sfpplus1-Router-P1-20", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = sw.Id, DeviceName = sw.Name, VlanId = 30, VlanName = "V30", InterfaceName = "sfp-sfpplus1-Router-P1-20", IsTagged = true, Mode = "trunk" },
+                new PortVlanMembership { DeviceId = sw.Id, DeviceName = sw.Name, VlanId = 1132, VlanName = "V1132", InterfaceName = "sfp-sfpplus1-Router-P1-20", IsTagged = true, Mode = "trunk" }
+            ],
+            [],
+            macTable:
+            [
+                new MacTableEntry { MacAddress = "BC:24:11:B7:7E:1E", InterfaceName = "sfp-sfpplus1-Router-P1-20", VlanId = 30 }
+            ],
+            arpTable:
+            [
+                new ArpEntry { IpAddress = "10.192.10.233", MacAddress = "BC:24:11:52:DA:BE", InterfaceName = "vlan10" },
+                new ArpEntry { IpAddress = "10.192.20.239", MacAddress = "BC:24:11:39:95:20", InterfaceName = "vlan20" },
+                new ArpEntry { IpAddress = "10.192.30.53", MacAddress = "BC:24:11:B7:7E:1E", InterfaceName = "vlan30" },
+                new ArpEntry { IpAddress = "10.192.40.233", MacAddress = "BC:24:11:EF:63:55", InterfaceName = "vlan40" },
+                new ArpEntry { IpAddress = "10.192.50.222", MacAddress = "BC:24:11:F1:58:66", InterfaceName = "vlan50" },
+                new ArpEntry { IpAddress = "10.192.60.225", MacAddress = "BC:24:11:30:DF:C4", InterfaceName = "vlan60" }
+            ]);
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-pve-multivlan.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-pve-multivlan.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-pve-multivlan.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-pve-multivlan.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-pve-multivlan.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        var guest = new ProxmoxGuestInfo { Vmid = 109, Name = "tool2", Type = "qemu", Node = "lalapx1", Status = "running" };
+        ProxmoxApiDriver.ParseGuestConfig("""
+        {
+          "data": {
+            "net0": "virtio=BC:24:11:52:DA:BE,bridge=vmbr0,firewall=1,tag=10",
+            "net1": "virtio=BC:24:11:B7:7E:1E,bridge=vmbr0,firewall=1,tag=30",
+            "net2": "virtio=BC:24:11:F1:58:66,bridge=vmbr0,firewall=1,tag=50",
+            "net3": "virtio=BC:24:11:4B:8D:B3,bridge=vmbr0,firewall=1,link_down=1,tag=200",
+            "net4": "virtio=BC:24:11:39:95:20,bridge=vmbr0,firewall=1,tag=20",
+            "net5": "virtio=BC:24:11:EF:63:55,bridge=vmbr0,firewall=1,tag=40",
+            "net8": "virtio=BC:24:11:30:DF:C4,bridge=vmbr0,firewall=1,tag=60"
+          }
+        }
+        """, guest);
+
+        svc.GetDeviceState(pve.Id)!.ProxmoxGuests = [guest];
+        svc.PostProcessPollCycle();
+
+        // All 6 duplicate tool2 devices must be merged into a single VM device in inventory
+        var tool2Devices = inv.GetDevices()
+            .Where(d => d.Name.StartsWith("tool2", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var singleVm = Assert.Single(tool2Devices);
+
+        var vmState = svc.GetDeviceState(singleVm.Id)!;
+        // All 6 VLAN IPs must be owned by the single surviving VM device
+        foreach (var (_, _, ip) in dupIps)
+        {
+            Assert.Contains(vmState.IpAddresses, x => x.IpAddress == ip);
+        }
+
+        // link_down=1 NIC (net3) must be marked down while active NICs are up
+        var net3 = vmState.Interfaces.Single(i => i.Name == "net3");
+        Assert.Equal("down", net3.AdminStatus);
+        Assert.Equal("down", net3.OperStatus);
+        Assert.Equal(6, vmState.InterfacesUp);
+        Assert.Equal(7, vmState.InterfaceCount);
+
+        // In Topology, tool2 must be wired via proxmox-bridge (not FDB uplink to Floor-P1-15) and must NOT inherit VLAN 1132
+        var topo = svc.GetTopologyGraph();
+        Assert.DoesNotContain(topo.Edges, e =>
+            (e.Source == sw.Id && e.Target == singleVm.Id) ||
+            (e.Source == singleVm.Id && e.Target == sw.Id));
+        var vmEdges = topo.Edges.Where(e => e.Source == singleVm.Id || e.Target == singleVm.Id).ToList();
+        Assert.NotEmpty(vmEdges);
+        Assert.All(vmEdges, e => Assert.DoesNotContain(1132, e.Vlans));
+    }
+
+    [Fact]
+    public void DeduplicateSecondaryIpDevices_DoesNotMutuallyDeleteSymmetricDuplicates()
+    {
+        var cfg = new NetwerkConfig();
+        cfg.InfluxDb.Enabled = false;
+
+        var inv = new InventoryStore(Path.Combine(_tempDir, "inv-sym-dup.db"), new PassThroughSecretProtector());
+        var d1 = inv.UpsertDevice(new ManagedDevice { Id = "vm-a", Name = "app1", Host = "10.10.10.5", DriverType = "ping", VendorProfile = "generic-posix", Tags = ["auto-crawled"] });
+        var d2 = inv.UpsertDevice(new ManagedDevice { Id = "vm-b", Name = "app1", Host = "10.10.20.5", DriverType = "ping", VendorProfile = "generic-posix", Tags = ["auto-crawled"] });
+
+        var svc = new DashboardDataService(
+            cfg,
+            inv,
+            new AlarmStore(Path.Combine(_tempDir, "alarms-sym-dup.db")),
+            new ConfigBackupStore(Path.Combine(_tempDir, "backups-sym-dup.db")),
+            new TestStore(Path.Combine(_tempDir, "tests-sym-dup.db")),
+            new AuditLogStore(Path.Combine(_tempDir, "audit-sym-dup.db")),
+            new DashboardStore(Path.Combine(_tempDir, "dashboards-sym-dup.json")),
+            new TelemetryStore(cfg.InfluxDb),
+            new DeviceDriverFactory(),
+            new HostDiagnosticRunner(),
+            new NetworkScanService(),
+            new SseHub());
+
+        // Both symmetric duplicates list each other's IP
+        List<InterfaceIpAddress> sharedIps =
+        [
+            new InterfaceIpAddress { IpAddress = "10.10.10.5", PrefixLength = 24, NetworkCidr = "10.10.10.0/24", InterfaceName = "net0" },
+            new InterfaceIpAddress { IpAddress = "10.10.20.5", PrefixLength = 24, NetworkCidr = "10.10.20.0/24", InterfaceName = "net1" }
+        ];
+        svc.GetDeviceState(d1.Id)!.IpAddresses = [.. sharedIps];
+        svc.GetDeviceState(d2.Id)!.IpAddresses = [.. sharedIps];
+
+        var merged = svc.DeduplicateSecondaryIpDevices();
+        Assert.Equal(1, merged);
+        Assert.Single(inv.GetDevices());
+    }
 }

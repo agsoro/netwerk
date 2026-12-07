@@ -27,6 +27,9 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
 
     [GeneratedRegex(@"\bname=([A-Za-z0-9._-]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex NicNameRegex();
+
+    [GeneratedRegex(@"\blink_down=1\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex LinkDownRegex();
     public string DriverName => "proxmox-api";
     public bool IsBusy { get; private set; }
 
@@ -1052,6 +1055,8 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
                     }
                 }
 
+                nic.LinkDown = LinkDownRegex().IsMatch(val);
+
                 guest.Nics.Add(nic);
             }
         }
@@ -1071,12 +1076,17 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
 
         foreach (var iface in resultArr.EnumerateArray())
         {
+            string? normMac = null;
             if (TryGetString(iface, "hardware-address", out var mac))
             {
                 var norm = mac.ToUpperInvariant();
-                if (norm != "00:00:00:00:00:00" && !guest.MacAddresses.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                if (norm != "00:00:00:00:00:00")
                 {
-                    guest.MacAddresses.Add(norm);
+                    normMac = norm;
+                    if (!guest.MacAddresses.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                    {
+                        guest.MacAddresses.Add(norm);
+                    }
                 }
             }
 
@@ -1087,10 +1097,24 @@ public sealed partial class ProxmoxApiDriver : INetworkDeviceDriver, IConfigBack
                     if (TryGetString(ipObj, "ip-address-type", out var ipType) &&
                         ipType.Equals("ipv4", StringComparison.OrdinalIgnoreCase) &&
                         TryGetString(ipObj, "ip-address", out var ip) &&
-                        !ip.StartsWith("127.", StringComparison.Ordinal) &&
-                        !guest.IpAddresses.Contains(ip, StringComparer.OrdinalIgnoreCase))
+                        !ip.StartsWith("127.", StringComparison.Ordinal))
                     {
-                        guest.IpAddresses.Add(ip);
+                        if (!guest.IpAddresses.Contains(ip, StringComparer.OrdinalIgnoreCase))
+                        {
+                            guest.IpAddresses.Add(ip);
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(normMac))
+                        {
+                            var matchedNic = guest.Nics.FirstOrDefault(n =>
+                                !string.IsNullOrWhiteSpace(n.MacAddress) &&
+                                n.MacAddress.Equals(normMac, StringComparison.OrdinalIgnoreCase) &&
+                                string.IsNullOrWhiteSpace(n.IpAddress));
+                            if (matchedNic is not null)
+                            {
+                                matchedNic.IpAddress = ip;
+                            }
+                        }
                     }
                 }
             }

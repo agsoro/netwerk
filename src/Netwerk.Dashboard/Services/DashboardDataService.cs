@@ -718,8 +718,10 @@ public sealed partial class DashboardDataService
             return;
         }
 
-        // Build fleet IP -> MACs map from ARP tables for matching ping/SSH-only VM devices
+        // Build fleet IP -> MACs and MAC -> IPs maps from ARP & DHCP tables for matching multi-VLAN VM devices
         var arpMacsByIp = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var dhcpMacsByIp = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var ipsByMac = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var st in allStates)
         {
             foreach (var arp in st.ArpTable)
@@ -736,8 +738,43 @@ public sealed partial class DashboardDataService
                 }
 
                 set.Add(arp.MacAddress);
+
+                if (!ipsByMac.TryGetValue(arp.MacAddress, out var macIps))
+                {
+                    macIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    ipsByMac[arp.MacAddress] = macIps;
+                }
+
+                macIps.Add(arp.IpAddress);
+            }
+
+            foreach (var dhcp in st.DhcpHosts)
+            {
+                if (string.IsNullOrWhiteSpace(dhcp.IpAddress) || string.IsNullOrWhiteSpace(dhcp.MacAddress))
+                {
+                    continue;
+                }
+
+                if (!dhcpMacsByIp.TryGetValue(dhcp.IpAddress, out var set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    dhcpMacsByIp[dhcp.IpAddress] = set;
+                }
+
+                set.Add(dhcp.MacAddress);
+
+                if (!ipsByMac.TryGetValue(dhcp.MacAddress, out var macIps))
+                {
+                    macIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    ipsByMac[dhcp.MacAddress] = macIps;
+                }
+
+                macIps.Add(dhcp.IpAddress);
             }
         }
+
+        var allStatesList = allStates.ToList();
+        var claimedDeviceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // Build fleet VLAN name lookup so synthesized VM VLANs get human-readable names (e.g. from OPNsense/switches)
         var vlanNameLookup = new Dictionary<int, string>();
@@ -784,7 +821,18 @@ public sealed partial class DashboardDataService
 
             foreach (var guest in pve.ProxmoxGuests)
             {
-                var matched = FindDeviceForProxmoxGuest(guest, allStates, pve.Device.Id, arpMacsByIp);
+                var autoId = $"pve-{pve.Device.Id}-{guest.Type}-{guest.Vmid}";
+                var matches = FindDevicesForProxmoxGuest(
+                    guest,
+                    allStatesList,
+                    pve.Device.Id,
+                    autoId,
+                    arpMacsByIp,
+                    dhcpMacsByIp,
+                    claimedDeviceIds);
+                var matched = matches.Count > 0 ? matches[0] : null;
+                var mergedDuplicateHosts = new List<string>();
+
                 if (matched is null)
                 {
                     // Resolve IP from guest config/agent, or fleet ARP/DHCP by MAC/hostname
@@ -795,14 +843,13 @@ public sealed partial class DashboardDataService
                         resolvedIp = arpMacsByIp.FirstOrDefault(kv => kv.Value.Any(guestMacSet.Contains)).Key;
                         if (string.IsNullOrWhiteSpace(resolvedIp))
                         {
-                            resolvedIp = allStates
+                            resolvedIp = allStatesList
                                 .SelectMany(s => s.DhcpHosts)
                                 .FirstOrDefault(h => !string.IsNullOrWhiteSpace(h.MacAddress) && guestMacSet.Contains(h.MacAddress))
                                 ?.IpAddress;
                         }
                     }
 
-                    var autoId = $"pve-{pve.Device.Id}-{guest.Type}-{guest.Vmid}";
                     var hasIp = !string.IsNullOrWhiteSpace(resolvedIp);
                     var created = _inventory.UpsertDevice(new ManagedDevice
                     {
@@ -825,16 +872,59 @@ public sealed partial class DashboardDataService
                         LastPolledAt = DateTimeOffset.UtcNow
                     };
                     _states[created.Id] = matched;
-                    allStates = [.. allStates, matched];
+                    allStatesList.Add(matched);
                 }
-                else if (!matched.Device.Enabled && guest.IpAddresses.Count > 0 &&
-                         matched.Device.Id.StartsWith("pve-", StringComparison.OrdinalIgnoreCase))
+                else
                 {
-                    // Upgrade previously no-IP auto-created VM once an IP is learned
-                    matched.Device.Host = guest.IpAddresses[0];
-                    matched.Device.Enabled = true;
-                    _inventory.UpsertDevice(matched.Device);
+                    if (!matched.Device.Enabled && guest.IpAddresses.Count > 0 &&
+                        matched.Device.Id.StartsWith("pve-", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Upgrade previously no-IP auto-created VM once an IP is learned
+                        matched.Device.Host = guest.IpAddresses[0];
+                        matched.Device.Enabled = true;
+                        _inventory.UpsertDevice(matched.Device);
+                    }
+
+                    // Merge & remove duplicate regular-host entries created for other VLAN IPs of this same VM
+                    for (var dupIdx = 1; dupIdx < matches.Count; dupIdx++)
+                    {
+                        var dup = matches[dupIdx];
+                        if (!IsAutoMergeableDuplicateHost(dup.Device))
+                        {
+                            continue;
+                        }
+
+                        var dupVmid = dup.ExtendedProperties.GetValueOrDefault("proxmoxVmid");
+                        var dupPveId = dup.ExtendedProperties.GetValueOrDefault("proxmoxHostId");
+                        if (!string.IsNullOrWhiteSpace(dupVmid) &&
+                            string.Equals(dupPveId, pve.Device.Id, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(dupVmid, guest.Vmid.ToString(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (IsIpv4Address(dup.Device.Host))
+                        {
+                            mergedDuplicateHosts.Add(dup.Device.Host);
+                        }
+
+                        pve.Neighbors.RemoveAll(n =>
+                            n.Protocol.Equals("proxmox-bridge", StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(n.RemoteDeviceId, dup.Device.Id, StringComparison.OrdinalIgnoreCase));
+
+                        var orig = $"{dup.Device.Name} ({dup.Device.Id})";
+                        _alarms.Clear(orig, "device_down");
+                        _alarms.Clear(orig, "auth_failed");
+                        _alarms.Clear(orig, "backup_failed");
+                        _inventory.DeleteDevice(dup.Device.Id);
+                        RemoveDeviceState(dup.Device.Id);
+                        allStatesList.Remove(dup);
+
+                        Log.Info("Inventory", $"Merged duplicate multi-VLAN Proxmox VM host '{dup.Device.Name}' ({dup.Device.Host}) into '{matched.Device.Name}' ({matched.Device.Host}) for {guest.Type} #{guest.Vmid}.");
+                    }
                 }
+
+                claimedDeviceIds.Add(matched.Device.Id);
 
                 matched.ExtendedProperties["isVirtualMachine"] = "true";
                 matched.ExtendedProperties["vmType"] = guest.Type;
@@ -917,7 +1007,8 @@ public sealed partial class DashboardDataService
                             (!string.IsNullOrWhiteSpace(nic.MacAddress) &&
                              string.Equals(i.MacAddress, nic.MacAddress, StringComparison.OrdinalIgnoreCase)));
 
-                        var desiredOper = guest.Status.Equals("running", StringComparison.OrdinalIgnoreCase) ? "up" : "down";
+                        var desiredAdmin = nic.LinkDown ? "down" : "up";
+                        var desiredOper = guest.Status.Equals("running", StringComparison.OrdinalIgnoreCase) && !nic.LinkDown ? "up" : "down";
                         if (existingIf is null)
                         {
                             existingIf = new DeviceInterface
@@ -927,7 +1018,7 @@ public sealed partial class DashboardDataService
                                 Description = $"Proxmox {guest.Type.ToUpperInvariant()} #{guest.Vmid} virtual NIC",
                                 BridgeName = nic.Bridge,
                                 MacAddress = nic.MacAddress,
-                                AdminStatus = "up",
+                                AdminStatus = desiredAdmin,
                                 OperStatus = desiredOper,
                                 Pvid = nic.VlanId,
                                 UntaggedVlans = nic.VlanId.HasValue ? [nic.VlanId.Value] : []
@@ -949,6 +1040,12 @@ public sealed partial class DashboardDataService
                                 !string.Equals(existingIf.MacAddress, nic.MacAddress, StringComparison.OrdinalIgnoreCase))
                             {
                                 existingIf.MacAddress = nic.MacAddress;
+                                snapshotChanged = true;
+                            }
+
+                            if (isProxmoxSynthesized && existingIf.AdminStatus != desiredAdmin)
+                            {
+                                existingIf.AdminStatus = desiredAdmin;
                                 snapshotChanged = true;
                             }
 
@@ -1030,6 +1127,81 @@ public sealed partial class DashboardDataService
                         }
                     }
 
+                    // 4. Sync all known VM IP addresses (from guest config/agent, fleet ARP/DHCP by NIC MAC, and merged duplicate hosts)
+                    // so multi-VLAN VMs own all of their IPs and AutoCrawl/Deduplicate never create duplicate devices per VLAN.
+                    var guestIpMapping = new Dictionary<string, (string IfName, int? VlanId)>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var nic in guest.Nics)
+                    {
+                        if (IsIpv4Address(nic.IpAddress))
+                        {
+                            guestIpMapping.TryAdd(nic.IpAddress!, (nic.Name, nic.VlanId));
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(nic.MacAddress) &&
+                            ipsByMac.TryGetValue(nic.MacAddress, out var nicMacIps))
+                        {
+                            foreach (var ip in nicMacIps.Where(IsIpv4Address))
+                            {
+                                guestIpMapping.TryAdd(ip, (nic.Name, nic.VlanId));
+                            }
+                        }
+                    }
+
+                    var defaultIfName = guest.Nics.FirstOrDefault()?.Name ?? "net0";
+                    var defaultVlanId = guest.Nics.Count == 1 ? guest.Nics[0].VlanId : null;
+                    foreach (var ip in guest.IpAddresses.Where(IsIpv4Address))
+                    {
+                        guestIpMapping.TryAdd(ip, (defaultIfName, defaultVlanId));
+                    }
+
+                    foreach (var mac in guest.MacAddresses)
+                    {
+                        if (ipsByMac.TryGetValue(mac, out var macIps))
+                        {
+                            foreach (var ip in macIps.Where(IsIpv4Address))
+                            {
+                                guestIpMapping.TryAdd(ip, (defaultIfName, defaultVlanId));
+                            }
+                        }
+                    }
+
+                    foreach (var dupIp in mergedDuplicateHosts.Where(IsIpv4Address))
+                    {
+                        guestIpMapping.TryAdd(dupIp, (defaultIfName, defaultVlanId));
+                    }
+
+                    if (IsIpv4Address(matched.Device.Host))
+                    {
+                        guestIpMapping.TryAdd(matched.Device.Host, (defaultIfName, defaultVlanId));
+                    }
+
+                    var pveIpComment = $"Proxmox {guest.Type.ToUpperInvariant()} #{guest.Vmid}";
+                    foreach (var (ip, (ifName, vlanId)) in guestIpMapping)
+                    {
+                        var existingIp = matched.IpAddresses.FirstOrDefault(x =>
+                            x.IpAddress.Equals(ip, StringComparison.OrdinalIgnoreCase));
+                        if (existingIp is null)
+                        {
+                            matched.IpAddresses.Add(new InterfaceIpAddress
+                            {
+                                IpAddress = ip,
+                                PrefixLength = 24,
+                                NetworkCidr = InferSlash24Cidr(ip),
+                                InterfaceName = ifName,
+                                VlanId = vlanId,
+                                Comment = pveIpComment
+                            });
+                            snapshotChanged = true;
+                        }
+                        else if (existingIp.Comment?.StartsWith("Proxmox ", StringComparison.OrdinalIgnoreCase) == true &&
+                                 (!string.Equals(existingIp.InterfaceName, ifName, StringComparison.OrdinalIgnoreCase) || existingIp.VlanId != vlanId))
+                        {
+                            existingIp.InterfaceName = ifName;
+                            existingIp.VlanId = vlanId;
+                            snapshotChanged = true;
+                        }
+                    }
+
                     if (snapshotChanged)
                     {
                         matched.InterfaceCount = matched.Interfaces.Count;
@@ -1057,63 +1229,189 @@ public sealed partial class DashboardDataService
         site.Equals("default", StringComparison.OrdinalIgnoreCase) ||
         site.Equals("auto-discovered", StringComparison.OrdinalIgnoreCase);
 
-    private static DeviceRuntimeState? FindDeviceForProxmoxGuest(
+    private static List<DeviceRuntimeState> FindDevicesForProxmoxGuest(
         ProxmoxGuestInfo guest,
         IReadOnlyList<DeviceRuntimeState> allStates,
         string pveHostId,
-        Dictionary<string, HashSet<string>> arpMacsByIp)
+        string expectedAutoId,
+        Dictionary<string, HashSet<string>> arpMacsByIp,
+        Dictionary<string, HashSet<string>> dhcpMacsByIp,
+        HashSet<string> claimedDeviceIds)
     {
         var guestMacs = new HashSet<string>(guest.MacAddresses, StringComparer.OrdinalIgnoreCase);
         var guestIps = new HashSet<string>(guest.IpAddresses, StringComparer.OrdinalIgnoreCase);
         var guestShortName = guest.Name.Split('.')[0];
+        var vmidStr = guest.Vmid.ToString();
 
-        // 1. Match by MAC address (device interfaces or fleet ARP for device.Host)
-        if (guestMacs.Count > 0)
+        var matched = new List<DeviceRuntimeState>();
+        foreach (var st in allStates)
         {
-            foreach (var st in allStates)
+            if (st.Device.Id.Equals(pveHostId, StringComparison.OrdinalIgnoreCase) ||
+                claimedDeviceIds.Contains(st.Device.Id))
             {
-                if (st.Device.Id.Equals(pveHostId, StringComparison.OrdinalIgnoreCase)) continue;
-                if (st.Interfaces.Any(i => !string.IsNullOrWhiteSpace(i.MacAddress) && guestMacs.Contains(i.MacAddress)))
-                {
-                    return st;
-                }
+                continue;
+            }
 
-                if (arpMacsByIp.TryGetValue(st.Device.Host, out var hostMacs) && hostMacs.Any(guestMacs.Contains))
+            var isMatch = false;
+
+            // 0. Exact auto-created ID or existing Proxmox host + VMID link
+            if (st.Device.Id.Equals(expectedAutoId, StringComparison.OrdinalIgnoreCase) ||
+                (string.Equals(st.ExtendedProperties.GetValueOrDefault("proxmoxHostId"), pveHostId, StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(st.ExtendedProperties.GetValueOrDefault("proxmoxVmid"), vmidStr, StringComparison.OrdinalIgnoreCase)))
+            {
+                isMatch = true;
+            }
+
+            // 1. Match by MAC address (device interfaces, fleet ARP, or fleet DHCP for device.Host)
+            if (!isMatch && guestMacs.Count > 0)
+            {
+                if (st.Interfaces.Any(i => !string.IsNullOrWhiteSpace(i.MacAddress) && guestMacs.Contains(i.MacAddress)) ||
+                    (arpMacsByIp.TryGetValue(st.Device.Host, out var hostArpMacs) && hostArpMacs.Any(guestMacs.Contains)) ||
+                    (dhcpMacsByIp.TryGetValue(st.Device.Host, out var hostDhcpMacs) && hostDhcpMacs.Any(guestMacs.Contains)))
                 {
-                    return st;
+                    isMatch = true;
                 }
             }
-        }
 
-        // 2. Match by IP address
-        if (guestIps.Count > 0)
-        {
-            foreach (var st in allStates)
+            // 2. Match by IP address
+            if (!isMatch && guestIps.Count > 0)
             {
-                if (st.Device.Id.Equals(pveHostId, StringComparison.OrdinalIgnoreCase)) continue;
                 if (guestIps.Contains(st.Device.Host) || st.IpAddresses.Any(ip => guestIps.Contains(ip.IpAddress)))
                 {
-                    return st;
+                    isMatch = true;
                 }
             }
-        }
 
-        // 3. Match by device name / short hostname
-        if (!string.IsNullOrWhiteSpace(guest.Name))
-        {
-            foreach (var st in allStates)
+            // 3. Match by device name / short hostname
+            if (!isMatch && !string.IsNullOrWhiteSpace(guest.Name))
             {
-                if (st.Device.Id.Equals(pveHostId, StringComparison.OrdinalIgnoreCase)) continue;
                 var devShort = st.Device.Name.Split('.')[0];
                 if (st.Device.Name.Equals(guest.Name, StringComparison.OrdinalIgnoreCase) ||
-                    devShort.Equals(guestShortName, StringComparison.OrdinalIgnoreCase))
+                    (!string.IsNullOrWhiteSpace(guestShortName) && devShort.Equals(guestShortName, StringComparison.OrdinalIgnoreCase)))
                 {
-                    return st;
+                    isMatch = true;
                 }
+            }
+
+            if (isMatch)
+            {
+                matched.Add(st);
             }
         }
 
-        return null;
+        if (matched.Count <= 1)
+        {
+            return matched;
+        }
+
+        matched.Sort((a, b) => CompareCanonicalDevicePriority(a, b, expectedAutoId, guest.IpAddresses));
+        return matched;
+    }
+
+    private static int GetCanonicalDeviceTier(ManagedDevice d, string? preferredAutoId = null)
+    {
+        if (!IsRegularHost(d))
+        {
+            return 0; // Infrastructure / explicitly profiled vendor device always wins
+        }
+
+        var isAutoCrawled = d.Tags.Contains("auto-crawled", StringComparer.OrdinalIgnoreCase);
+        var isPveAuto = d.Id.StartsWith("pve-", StringComparison.OrdinalIgnoreCase);
+        if (!isAutoCrawled && !isPveAuto)
+        {
+            return 1; // Manually created device
+        }
+
+        if (!string.IsNullOrWhiteSpace(preferredAutoId) &&
+            d.Id.Equals(preferredAutoId, StringComparison.OrdinalIgnoreCase))
+        {
+            return 2; // Canonical pve-{hostId}-{type}-{vmid} device
+        }
+
+        if (isPveAuto)
+        {
+            return 3;
+        }
+
+        return 4; // Auto-crawled regular host
+    }
+
+    private static int CompareCanonicalDevicePriority(
+        DeviceRuntimeState a,
+        DeviceRuntimeState b,
+        string? preferredAutoId = null,
+        IReadOnlyList<string>? preferredIps = null)
+    {
+        var tierCmp = GetCanonicalDeviceTier(a.Device, preferredAutoId)
+            .CompareTo(GetCanonicalDeviceTier(b.Device, preferredAutoId));
+        if (tierCmp != 0)
+        {
+            return tierCmp;
+        }
+
+        if (preferredIps is { Count: > 0 })
+        {
+            var idxA = -1;
+            var idxB = -1;
+            for (var i = 0; i < preferredIps.Count; i++)
+            {
+                if (idxA < 0 && preferredIps[i].Equals(a.Device.Host, StringComparison.OrdinalIgnoreCase)) idxA = i;
+                if (idxB < 0 && preferredIps[i].Equals(b.Device.Host, StringComparison.OrdinalIgnoreCase)) idxB = i;
+            }
+
+            var rankA = idxA >= 0 ? idxA : int.MaxValue;
+            var rankB = idxB >= 0 ? idxB : int.MaxValue;
+            if (rankA != rankB)
+            {
+                return rankA.CompareTo(rankB);
+            }
+        }
+
+        var genericCmp = IsGenericDeviceName(a.Device.Name, a.Device.Host)
+            .CompareTo(IsGenericDeviceName(b.Device.Name, b.Device.Host));
+        if (genericCmp != 0)
+        {
+            return genericCmp;
+        }
+
+        var enabledCmp = b.Device.Enabled.CompareTo(a.Device.Enabled);
+        if (enabledCmp != 0)
+        {
+            return enabledCmp;
+        }
+
+        var onlineCmp = b.IsOnline.CompareTo(a.IsOnline);
+        if (onlineCmp != 0)
+        {
+            return onlineCmp;
+        }
+
+        var hostCmp = StringComparer.OrdinalIgnoreCase.Compare(a.Device.Host, b.Device.Host);
+        if (hostCmp != 0)
+        {
+            return hostCmp;
+        }
+
+        return StringComparer.OrdinalIgnoreCase.Compare(a.Device.Id, b.Device.Id);
+    }
+
+    private static bool IsAutoMergeableDuplicateHost(ManagedDevice device) =>
+        IsRegularHost(device) &&
+        (IsGenericDeviceName(device.Name, device.Host) ||
+         device.Id.StartsWith("pve-", StringComparison.OrdinalIgnoreCase) ||
+         device.Tags.Contains("auto-crawled", StringComparer.OrdinalIgnoreCase) ||
+         device.DriverType.Equals("ping", StringComparison.OrdinalIgnoreCase) ||
+         device.DriverType.Equals("ssh", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsIpv4Address(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        System.Net.IPAddress.TryParse(value, out var ip) &&
+        ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
+
+    private static string InferSlash24Cidr(string ipv4)
+    {
+        var parts = ipv4.Split('.');
+        return parts.Length == 4 ? $"{parts[0]}.{parts[1]}.{parts[2]}.0/24" : $"{ipv4}/32";
     }
 
     public void EnrichInventoryFromDhcpHosts()
@@ -1240,8 +1538,10 @@ public sealed partial class DashboardDataService
 
     public int DeduplicateSecondaryIpDevices()
     {
-        var allStates = GetDeviceStates();
-        // Map every secondary IP reported by a multi-homed device to its owning device
+        var allStates = GetDeviceStates().ToList();
+        allStates.Sort((a, b) => CompareCanonicalDevicePriority(a, b));
+
+        // Map every secondary IP reported by a multi-homed device to its highest-priority owning device
         var secondaryIpOwner = new Dictionary<string, DeviceRuntimeState>(StringComparer.OrdinalIgnoreCase);
         foreach (var st in allStates)
         {
@@ -1258,12 +1558,8 @@ public sealed partial class DashboardDataService
                     continue;
                 }
 
-                // Prefer infrastructure / non-regular hosts as the authoritative owner
-                if (!secondaryIpOwner.TryGetValue(ip.IpAddress, out var cur) ||
-                    (IsRegularHost(cur.Device) && !IsRegularHost(st.Device)))
-                {
-                    secondaryIpOwner[ip.IpAddress] = st;
-                }
+                // allStates is already sorted by canonical priority, so TryAdd keeps the authoritative owner
+                secondaryIpOwner.TryAdd(ip.IpAddress, st);
             }
         }
 
@@ -1273,21 +1569,24 @@ public sealed partial class DashboardDataService
         }
 
         var merged = 0;
+        var deletedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var candidate in allStates)
         {
             if (!secondaryIpOwner.TryGetValue(candidate.Device.Host, out var owner) ||
-                owner.Device.Id.Equals(candidate.Device.Id, StringComparison.OrdinalIgnoreCase))
+                owner.Device.Id.Equals(candidate.Device.Id, StringComparison.OrdinalIgnoreCase) ||
+                deletedIds.Contains(owner.Device.Id))
+            {
+                continue;
+            }
+
+            // Never delete a higher-priority device in favor of a lower-priority duplicate (prevents mutual deletion)
+            if (CompareCanonicalDevicePriority(candidate, owner) <= 0)
             {
                 continue;
             }
 
             // Only auto-remove generic / auto-crawled duplicate hosts (never delete a deliberately configured distinct infra device)
-            var isDuplicateGhost = IsRegularHost(candidate.Device) &&
-                                   (IsGenericDeviceName(candidate.Device.Name, candidate.Device.Host) ||
-                                    candidate.Device.Tags.Contains("auto-crawled", StringComparer.OrdinalIgnoreCase) ||
-                                    candidate.Device.DriverType.Equals("ping", StringComparison.OrdinalIgnoreCase) ||
-                                    candidate.Device.DriverType.Equals("ssh", StringComparison.OrdinalIgnoreCase));
-            if (!isDuplicateGhost)
+            if (!IsAutoMergeableDuplicateHost(candidate.Device))
             {
                 continue;
             }
@@ -1298,6 +1597,7 @@ public sealed partial class DashboardDataService
             _alarms.Clear(orig, "backup_failed");
             _inventory.DeleteDevice(candidate.Device.Id);
             RemoveDeviceState(candidate.Device.Id);
+            deletedIds.Add(candidate.Device.Id);
             merged++;
 
             Log.Info("Inventory", $"Merged duplicate secondary-IP host '{candidate.Device.Name}' ({candidate.Device.Host}) into '{owner.Device.Name}' ({owner.Device.Host}).");

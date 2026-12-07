@@ -19,6 +19,7 @@ public sealed class ProxmoxGuestNic
     public int? VlanId { get; set; }
     public List<int> TrunkVlans { get; set; } = [];
     public string? IpAddress { get; set; }
+    public bool LinkDown { get; set; }
 }
 
 public sealed class ProxmoxGuestInfo
